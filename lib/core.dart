@@ -479,6 +479,50 @@ class BookFingerprint {
 
 enum EngineKind { microsoft, fish, custom }
 
+/// Fish Audio 官方示例发音人（直接可用，不必再挑模型）
+const String defaultFishVoiceId = 'a688f2129bea41d1ae6042462892ecf8';
+
+/// 旧版误把模型版本当成发音人存进 voice 字段，需要迁移
+const String legacyFishModelVoice = 's3-pro-free';
+
+/// 用户自建发音人（可改名、删除）
+class VoiceEntry {
+  String id;
+  String name;
+  String engineId;
+  String voiceId;
+  String note;
+
+  VoiceEntry({
+    required this.id,
+    required this.name,
+    required this.engineId,
+    required this.voiceId,
+    this.note = '',
+  });
+
+  factory VoiceEntry.fromJson(dynamic raw) {
+    final m = asMap(raw);
+    return VoiceEntry(
+      id: asString(m['id'], DateTime.now().microsecondsSinceEpoch.toString()),
+      name: asString(m['name'], '未命名发音人'),
+      engineId: asString(m['engineId']),
+      voiceId: asString(m['voiceId']),
+      note: asString(m['note']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'engineId': engineId,
+        'voiceId': voiceId,
+        'note': note,
+      };
+
+  VoiceEntry clone() => VoiceEntry.fromJson(jsonDecode(jsonEncode(toJson())));
+}
+
 enum BodyMode { json, text, none }
 
 enum ResponseMode { bytes, base64Json, urlJson }
@@ -599,7 +643,7 @@ class EngineConfig {
         name: 'Fish Audio',
         kind: EngineKind.fish,
         enabled: false,
-        voice: 's3-pro-free',
+        voice: defaultFishVoiceId,
       );
 
   static EngineConfig customEngine() => EngineConfig(
@@ -617,13 +661,21 @@ class EngineConfig {
     final kind = kindStr == 'fish'
         ? EngineKind.fish
         : (kindStr == 'custom' ? EngineKind.custom : EngineKind.microsoft);
+    var voice = asString(
+      m['voice'],
+      kind == EngineKind.fish ? defaultFishVoiceId : 'zh-CN-XiaoxiaoNeural',
+    );
+    // 旧配置：Fish 的 voice 存的是模型版本号，迁移成官方示例发音人
+    if (kind == EngineKind.fish && (voice.trim().isEmpty || voice == legacyFishModelVoice)) {
+      voice = defaultFishVoiceId;
+    }
     return EngineConfig(
       id: asString(m['id'], 'ms'),
       name: asString(m['name'], '引擎'),
       kind: kind,
       enabled: asBool(m['enabled'], true),
       route: NetworkRoute.fromJson(m['route'] ?? m['proxy'] ?? m['proxyMode']),
-      voice: asString(m['voice'], kind == EngineKind.fish ? 's3-pro-free' : 'zh-CN-XiaoxiaoNeural'),
+      voice: voice,
       bitrate: asInt(m['bitrate'], 64),
       fishKey: asString(m['fishKey']),
       fishModel: asString(m['fishModel'], 's3-pro-free'),
@@ -787,13 +839,22 @@ class Bookmark {
 }
 
 class AppConfig {
-  int version = 3;
+  int version = 4;
 
   List<EngineConfig> engines = <EngineConfig>[];
   String activeEngineId = 'ms';
 
-  double speed = 1.0;
+  double speed = 1.75;
   int poolSize = 4;
+
+  /// 句与句之间的停顿（毫秒），默认 200
+  int sentenceGapMs = 200;
+
+  /// 并发预读句数（3–10）
+  int prefetchDepth = 4;
+
+  /// 用户自建发音人
+  List<VoiceEntry> voices = <VoiceEntry>[];
 
   bool autoCenter = true;
   bool autoInvertText = true;
@@ -816,7 +877,26 @@ class AppConfig {
 
   AppConfig() {
     engines = [EngineConfig.microsoft(), EngineConfig.fish(), EngineConfig.customEngine()];
+    ensureDefaultVoices();
   }
+
+  /// 新装用户先送一个可直接用的 Fish 示例发音人
+  void ensureDefaultVoices() {
+    final fish = engines.where((e) => e.kind == EngineKind.fish).toList();
+    if (fish.isEmpty) return;
+    final engineId = fish.first.id;
+    if (voices.any((v) => v.voiceId == defaultFishVoiceId)) return;
+    voices.add(VoiceEntry(
+      id: 'fish_default',
+      name: 'Fish 官方示例音色',
+      engineId: engineId,
+      voiceId: defaultFishVoiceId,
+      note: '可直接使用，也可改成自己的模型 ID',
+    ));
+  }
+
+  List<VoiceEntry> voicesOf(String engineId) =>
+      voices.where((v) => v.engineId == engineId).toList();
 
   EngineConfig? get activeEngine {
     for (final e in engines) {
@@ -830,15 +910,17 @@ class AppConfig {
   factory AppConfig.fromJson(dynamic raw) {
     final m = asMap(raw);
     final cfg = AppConfig();
-    cfg.version = asInt(m['version'], 3);
+    cfg.version = asInt(m['version'], 4);
     final engines = asList(m['engines']).map((e) => EngineConfig.fromJson(e)).toList();
     if (engines.isNotEmpty) cfg.engines = engines;
     cfg.activeEngineId = asString(m['activeEngineId'], cfg.engines.first.id);
     if (!cfg.engines.any((e) => e.id == cfg.activeEngineId)) {
       cfg.activeEngineId = cfg.engines.first.id;
     }
-    cfg.speed = asDouble(m['speed'], 1.0).clamp(0.75, 2.0).toDouble();
+    cfg.speed = asDouble(m['speed'], 1.75).clamp(0.75, 2.0).toDouble();
     cfg.poolSize = asInt(m['poolSize'], 4).clamp(1, 16).toInt();
+    cfg.sentenceGapMs = asInt(m['sentenceGapMs'], 200).clamp(0, 2000).toInt();
+    cfg.prefetchDepth = asInt(m['prefetchDepth'], 4).clamp(3, 10).toInt();
     cfg.autoCenter = asBool(m['autoCenter'], true);
     cfg.autoInvertText = asBool(m['autoInvertText'], true);
     cfg.fontSize = asDouble(m['fontSize'], 17).clamp(12, 32).toDouble();
@@ -857,6 +939,9 @@ class AppConfig {
     cfg.lastBookId = asString(m['lastBookId']);
     cfg.sentenceCacheSign = asString(m['sentenceCacheSign']);
     cfg.logLevel = asString(m['logLevel'], 'all');
+    final hasVoices = m.containsKey('voices');
+    cfg.voices = asList(m['voices']).map((e) => VoiceEntry.fromJson(e)).toList();
+    if (!hasVoices) cfg.ensureDefaultVoices();
     return cfg;
   }
 
@@ -866,6 +951,9 @@ class AppConfig {
         'activeEngineId': activeEngineId,
         'speed': speed,
         'poolSize': poolSize,
+        'sentenceGapMs': sentenceGapMs,
+        'prefetchDepth': prefetchDepth,
+        'voices': voices.map((e) => e.toJson()).toList(),
         'autoCenter': autoCenter,
         'autoInvertText': autoInvertText,
         'fontSize': fontSize,
@@ -960,3 +1048,4 @@ class BackupService {
     return cfg;
   }
 }
+//（注：内容由AI生成）

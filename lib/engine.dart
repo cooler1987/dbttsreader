@@ -338,7 +338,7 @@ class FishEngine implements TtsEngine {
   String get name => config.name;
 
   @override
-  String get defaultVoice => 's3-pro-free';
+  String get defaultVoice => defaultFishVoiceId;
 
   @override
   Future<Uint8List> synthesize({
@@ -352,9 +352,14 @@ class FishEngine implements TtsEngine {
     final client = await HttpClientFactory.create(config.route, timeout: const Duration(seconds: 20));
     final watch = Stopwatch()..start();
     try {
+      if (voice.trim().isEmpty) {
+        throw Exception('Fish Audio 未填写发音人 ID');
+      }
       final body = <String, dynamic>{
         'text': text,
-        'reference_id': voice.isEmpty ? config.fishModel : voice,
+        // model 是模型版本（s3-pro-free 等），发音人只能放在 reference_id
+        'model': config.fishModel,
+        'reference_id': voice.trim(),
         'format': config.fishFormat,
         'mp3_bitrate': config.bitrate,
         'latency': config.fishLatency,
@@ -911,3 +916,4 @@ class ConnectivityTester {
     return results;
   }
 }
+//（注：内容由AI生成）

@@ -410,7 +410,8 @@ class ReaderPlayer extends ChangeNotifier {
       index++;
       onProgress?.call(charOffset);
       _notify();
-      await Future<void>.delayed(const Duration(milliseconds: 40));
+      final gap = config.sentenceGapMs.clamp(0, 2000).toInt();
+      if (gap > 0) await Future<void>.delayed(Duration(milliseconds: gap));
     }
   }
 
@@ -439,7 +440,8 @@ class ReaderPlayer extends ChangeNotifier {
   }
 
   void _prefetchNear() {
-    for (var i = index + 1; i <= index + 2 && i < sentences.length; i++) {
+    final depth = config.prefetchDepth.clamp(3, 10).toInt();
+    for (var i = index + 1; i <= index + depth && i < sentences.length; i++) {
       unawaited(_prefetchOne(i));
     }
   }
@@ -610,6 +612,24 @@ class Mp3Exporter {
   }
 }
 
+// ────────────────────────────── 搜索结果（字符级） ──────────────────────────────
+
+class SearchHit {
+  final int sentence;
+  final int start;
+  final int end;
+  final int chapter;
+  final String snippet;
+
+  const SearchHit({
+    required this.sentence,
+    required this.start,
+    required this.end,
+    required this.chapter,
+    required this.snippet,
+  });
+}
+
 // ────────────────────────────── 控制器（书 + 播放 + 配置） ──────────────────────────────
 
 class ReaderController extends ChangeNotifier {
@@ -621,7 +641,7 @@ class ReaderController extends ChangeNotifier {
   String status = '';
   String? lastError;
 
-  List<int> searchHits = const <int>[];
+  List<SearchHit> searchHits = const <SearchHit>[];
   String searchQuery = '';
   int searchCursor = -1;
 
@@ -687,7 +707,7 @@ class ReaderController extends ChangeNotifier {
     try {
       final parsed = await BookParser.parseClipboard(text, config.rule);
       await _activate(parsed, addToShelf: true);
-      status = '已导入剪贴板文本';
+      status = '临时阅读（关闭后不保留）';
     } catch (e, st) {
       AppLogger.error('剪贴板导入失败', e, st);
       lastError = '$e';
@@ -704,13 +724,14 @@ class ReaderController extends ChangeNotifier {
     if (engineCfg != null) {
       tts = EngineFactory.create(engineCfg);
     }
-    final entry = currentEntryById(parsed.id);
-    final savedOffset = config.positions[parsed.id] ?? entry?.charOffset ?? 0;
+    final entry = parsed.ephemeral ? null : currentEntryById(parsed.id);
+    final savedOffset =
+        parsed.ephemeral ? 0 : (config.positions[parsed.id] ?? entry?.charOffset ?? 0);
     final startIndex = parsed.sentenceIndexAt(savedOffset);
     player.attachBook(parsed, startIndex, newEngine: tts, newVoice: engineCfg?.voice);
     _bindPlayer();
 
-    if (addToShelf) {
+    if (!parsed.ephemeral && addToShelf) {
       final existing = currentEntryById(parsed.id);
       if (existing == null) {
         config.shelf.add(BookEntry(
@@ -731,8 +752,11 @@ class ReaderController extends ChangeNotifier {
         existing.lastReadAt = DateTime.now().toIso8601String();
       }
     }
-    config.lastBookId = parsed.id;
-    ConfigStore.instance.scheduleSave();
+    // 临时阅读不记录“上次打开”，避免污染书架与断点
+    if (!parsed.ephemeral) {
+      config.lastBookId = parsed.id;
+      ConfigStore.instance.scheduleSave();
+    }
     _notify();
   }
 
@@ -787,7 +811,7 @@ class ReaderController extends ChangeNotifier {
 
   void _savePositionNow() {
     final b = book;
-    if (b == null) return;
+    if (b == null || b.ephemeral) return;
     final offset = player.charOffset;
     config.positions[b.id] = offset;
     final entry = currentEntryById(b.id);
@@ -860,7 +884,7 @@ class ReaderController extends ChangeNotifier {
     status = '正在按新规则重新断句…';
     _notify();
     try {
-      final updated = await BookParser.resegment(b, rule, save: true);
+      final updated = await BookParser.resegment(b, rule, save: !b.ephemeral);
       final newIndex = updated.sentenceIndexAt(offset);
       player.stop();
       book = updated;
@@ -881,38 +905,62 @@ class ReaderController extends ChangeNotifier {
   void search(String query) {
     searchQuery = query;
     searchCursor = -1;
-    if (query.isEmpty || book == null) {
-      searchHits = const <int>[];
+    final b = book;
+    if (query.trim().isEmpty || b == null) {
+      searchHits = const <SearchHit>[];
       _notify();
       return;
     }
-    final lower = book!.fullText.toLowerCase();
     final needle = query.toLowerCase();
-    final hits = <int>[];
+    final lower = b.fullText.toLowerCase();
+    final hits = <SearchHit>[];
     var from = 0;
     while (true) {
       final pos = lower.indexOf(needle, from);
       if (pos < 0) break;
-      final idx = book!.sentenceIndexAt(pos);
-      if (hits.isEmpty || hits.last != idx) hits.add(idx);
-      from = pos + needle.length;
-      if (hits.length > 3000) break;
+      final si = b.sentenceIndexAt(pos);
+      final chapter = b.chapterIndexAt(pos);
+      final s0 = math.max(0, pos - 24);
+      final s1 = math.min(b.fullText.length, pos + needle.length + 24);
+      final snippet = b.fullText
+          .substring(s0, s1)
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      hits.add(SearchHit(
+        sentence: si,
+        start: pos,
+        end: pos + needle.length,
+        chapter: chapter,
+        snippet: snippet,
+      ));
+      from = pos + math.max(1, needle.length);
+      if (hits.length >= 2000) break;
     }
     searchHits = hits;
     AppLogger.info('搜索「$query」命中 ${hits.length} 处');
     _notify();
   }
 
+  SearchHit? get currentHit =>
+      searchCursor >= 0 && searchCursor < searchHits.length ? searchHits[searchCursor] : null;
+
   void searchNext({bool backwards = false}) {
     if (searchHits.isEmpty) return;
     if (searchCursor < 0) {
-      searchCursor = 0;
+      searchCursor = backwards ? searchHits.length - 1 : 0;
     } else {
       searchCursor = backwards
           ? (searchCursor - 1 + searchHits.length) % searchHits.length
           : (searchCursor + 1) % searchHits.length;
     }
-    player.jumpTo(searchHits[searchCursor], autoplay: false);
+    player.jumpTo(searchHits[searchCursor].sentence, autoplay: false);
+    _notify();
+  }
+
+  void gotoHit(int index) {
+    if (searchHits.isEmpty) return;
+    searchCursor = index.clamp(0, searchHits.length - 1).toInt();
+    player.jumpTo(searchHits[searchCursor].sentence, autoplay: false);
     _notify();
   }
 
@@ -982,6 +1030,71 @@ class ReaderController extends ChangeNotifier {
     _notify();
   }
 
+  void setSentenceGap(int ms) {
+    config.sentenceGapMs = ms.clamp(0, 2000).toInt();
+    ConfigStore.instance.scheduleSave();
+    _notify();
+  }
+
+  void setPrefetchDepth(int depth) {
+    config.prefetchDepth = depth.clamp(3, 10).toInt();
+    ConfigStore.instance.scheduleSave();
+    _notify();
+  }
+
+  // ── 发音人管理 ──
+
+  void addVoice(String name, String voiceId, {String? note, String? engineId}) {
+    final eid = engineId ?? config.activeEngineId;
+    final vid = voiceId.trim();
+    if (vid.isEmpty) return;
+    for (final v in config.voices) {
+      if (v.engineId == eid && v.voiceId == vid) {
+        if (name.trim().isNotEmpty) v.name = name.trim();
+        if (note != null) v.note = note;
+        ConfigStore.instance.scheduleSave();
+        _notify();
+        return;
+      }
+    }
+    config.voices.add(VoiceEntry(
+      id: md5Hex('$eid|$vid|${DateTime.now().microsecondsSinceEpoch}'),
+      name: name.trim().isEmpty ? vid : name.trim(),
+      engineId: eid,
+      voiceId: vid,
+      note: note ?? '',
+    ));
+    ConfigStore.instance.scheduleSave();
+    _notify();
+  }
+
+  void renameVoice(String id, String name) {
+    for (final v in config.voices) {
+      if (v.id == id) {
+        v.name = name.trim().isEmpty ? v.name : name.trim();
+      }
+    }
+    ConfigStore.instance.scheduleSave();
+    _notify();
+  }
+
+  void removeVoice(String id) {
+    config.voices.removeWhere((v) => v.id == id);
+    ConfigStore.instance.scheduleSave();
+    _notify();
+  }
+
+  void selectVoice(String engineId, String voiceId) {
+    final i = config.engines.indexWhere((e) => e.id == engineId);
+    if (i < 0) return;
+    config.engines[i].voice = voiceId;
+    if (config.activeEngineId == engineId) {
+      player.setVoice(voiceId);
+    }
+    ConfigStore.instance.scheduleSave();
+    _notify();
+  }
+
   // ── 备份 / 恢复 ──
 
   String exportBackup() => BackupService.export(config);
@@ -1005,6 +1118,9 @@ class ReaderController extends ChangeNotifier {
     config.bookmarks = cfg.bookmarks;
     config.positions = cfg.positions;
     config.logLevel = cfg.logLevel;
+    config.voices = cfg.voices;
+    config.sentenceGapMs = cfg.sentenceGapMs;
+    config.prefetchDepth = cfg.prefetchDepth;
     AppLogger.setLevel(AppLogger.levelFromName(cfg.logLevel));
     player.speed = cfg.speed;
     player.voice = cfg.activeEngine?.voice ?? '';
@@ -1030,3 +1146,4 @@ class ReaderController extends ChangeNotifier {
     super.dispose();
   }
 }
+//（注：内容由AI生成）

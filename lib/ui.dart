@@ -10,6 +10,7 @@ import 'dart:math' as math;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
@@ -40,8 +41,14 @@ class _HomePageState extends State<HomePage> {
   bool _dragging = false;
   bool _showShelf = true;
 
-  List<int>? _hitSource;
-  Set<int> _hitSet = <int>{};
+  List<SearchHit>? _hitSource;
+  Map<int, List<List<int>>> _hitRanges = <int, List<List<int>>>{};
+  Timer? _searchDebounce;
+
+  bool _showOutline = true;
+  final Set<int> _collapsed = <int>{};
+  final GlobalKey _outlineCurrentKey = GlobalKey();
+  int _lastChapter = -1;
 
   @override
   void initState() {
@@ -50,25 +57,17 @@ class _HomePageState extends State<HomePage> {
     if (c.book != null) {
       _bookId = '${c.book!.id}|${c.book!.ruleSign}|${c.book!.sentences.length}|${c.book!.fullText.length}';
       _rebuildParagraphs();
+      _lastChapter = c.player.chapterIndex;
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _restoreLast());
   }
 
   @override
   void dispose() {
     c.removeListener(_onChanged);
+    _searchDebounce?.cancel();
     _scroll.dispose();
     _searchCtrl.dispose();
     super.dispose();
-  }
-
-  Future<void> _restoreLast() async {
-    final id = c.config.lastBookId;
-    if (id.isEmpty || c.book != null) return;
-    final entry = c.currentEntryById(id);
-    if (entry == null || entry.format == 'clip') return;
-    if (!File(entry.path).existsSync()) return;
-    await c.openShelf(entry);
   }
 
   void _onChanged() {
@@ -82,12 +81,24 @@ class _HomePageState extends State<HomePage> {
       _lastIndex = c.player.index;
       if (c.config.autoCenter) _scrollToCurrent();
     }
+    if (c.player.chapterIndex != _lastChapter) {
+      _lastChapter = c.player.chapterIndex;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final ctx = _outlineCurrentKey.currentContext;
+        if (ctx != null) {
+          Scrollable.ensureVisible(ctx, alignment: 0.35, duration: const Duration(milliseconds: 200));
+        }
+      });
+    }
     setState(() {});
   }
 
   void _rebuildParagraphs() {
     _byPara = <int, List<int>>{};
     _paraKeys.clear();
+    _hitSource = null;
+    _hitRanges = <int, List<List<int>>>{};
     final book = c.book;
     if (book == null) return;
     for (var i = 0; i < book.sentences.length; i++) {
@@ -96,12 +107,24 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Set<int> get _hits {
-    if (!identical(_hitSource, c.searchHits)) {
-      _hitSource = c.searchHits;
-      _hitSet = c.searchHits.toSet();
+  Map<int, List<List<int>>> get _hitsBySentence {
+    final list = c.searchHits;
+    if (!identical(_hitSource, list)) {
+      _hitSource = list;
+      final map = <int, List<List<int>>>{};
+      final b = c.book;
+      if (b != null) {
+        for (final h in list) {
+          if (h.sentence >= b.sentences.length) continue;
+          final sent = b.sentences[h.sentence];
+          final a = (h.start - sent.start).clamp(0, sent.text.length);
+          final z = (h.end - sent.start).clamp(0, sent.text.length);
+          if (z > a) (map[h.sentence] ??= <List<int>>[]).add(<int>[a, z]);
+        }
+      }
+      _hitRanges = map;
     }
-    return _hitSet;
+    return _hitRanges;
   }
 
   void _scrollToCurrent() {
@@ -128,6 +151,328 @@ class _HomePageState extends State<HomePage> {
         }
       });
     });
+  }
+
+  void _scrollToHit(SearchHit hit, {int attempt = 0}) {
+    final book = c.book;
+    if (book == null || hit.sentence >= book.sentences.length) return;
+    final para = book.sentences[hit.sentence].para;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _paraKeys[para]?.currentContext;
+      if (ctx == null) {
+        if (attempt >= 1) return;
+        if (_scroll.hasClients) {
+          final max = _scroll.position.maxScrollExtent;
+          if (max > 0) {
+            final frac = para / math.max(1, book.paragraphCount - 1);
+            _scroll.jumpTo((max * frac).clamp(0.0, max).toDouble());
+          }
+        }
+        _scrollToHit(hit, attempt: attempt + 1);
+        return;
+      }
+      final ro = ctx.findRenderObject();
+      if (ro is! RenderBox || !_scroll.hasClients) return;
+      final viewport = RenderAbstractViewport.of(ro);
+      final base = viewport.getOffsetToReveal(ro, 0.0).offset;
+      double lineTop = 0;
+      final gi = _byPara[para];
+      if (gi != null && gi.isNotEmpty) {
+        final sent = book.sentences[hit.sentence];
+        final a = (hit.start - sent.start).clamp(0, sent.text.length);
+        final z = (hit.end - sent.start).clamp(0, sent.text.length);
+        var before = 0;
+        for (final x in gi) {
+          if (x == hit.sentence) break;
+          before += book.sentences[x].text.length;
+        }
+        final tp = TextPainter(
+          text: TextSpan(
+            style: TextStyle(fontSize: c.config.fontSize, height: c.config.lineHeight, letterSpacing: 0.2),
+            children: [
+              for (final x in gi) TextSpan(text: book.sentences[x].text),
+            ],
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: ro.size.width);
+        final boxes = tp.getBoxesForSelection(
+          TextSelection(baseOffset: before + a, extentOffset: before + z),
+        );
+        if (boxes.isNotEmpty) lineTop = boxes.first.top;
+        tp.dispose();
+      }
+      final vh = _scroll.position.viewportDimension;
+      final target = (base + lineTop - vh * 0.42).clamp(0.0, _scroll.position.maxScrollExtent);
+      _scroll.animateTo(target, duration: const Duration(milliseconds: 300), curve: Curves.easeOutCubic);
+    });
+  }
+
+  int? _sentenceAt(Offset local, double width, TextStyle style, List<TextSpan> spans, List<MapEntry<int, String>> entries) {
+    final painter = TextPainter(
+      text: TextSpan(style: style, children: spans),
+      textDirection: TextDirection.ltr,
+      maxLines: null,
+    )..layout(maxWidth: width);
+    final pos = painter.getPositionForOffset(local);
+    painter.dispose();
+    var acc = 0;
+    for (final e in entries) {
+      acc += e.value.length;
+      if (pos.offset <= acc) return e.key;
+    }
+    return entries.isEmpty ? null : entries.last.key;
+  }
+
+  void _copyPlain(String text, String label) {
+    if (text.trim().isEmpty) {
+      _toast('没有可复制的内容');
+      return;
+    }
+    Clipboard.setData(ClipboardData(text: text));
+    _toast('已复制$label，共 ${text.length} 字');
+  }
+
+  Future<void> _showParagraphMenu(int gi, Offset globalPosition) async {
+    final book = c.book;
+    if (book == null) return;
+    final sentence = book.sentences[gi];
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final size = overlay?.size ?? const Size(800, 600);
+    final selected = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        globalPosition.dx.clamp(0.0, size.width - 8),
+        globalPosition.dy.clamp(0.0, size.height - 8),
+        size.width - globalPosition.dx,
+        size.height - globalPosition.dy,
+      ),
+      items: const [
+        PopupMenuItem(value: 'play', child: _MenuRow(icon: Icons.play_arrow, label: '从这句开始朗读')),
+        PopupMenuItem(value: 'toggle', child: _MenuRow(icon: Icons.pause, label: '暂停 / 继续')),
+        PopupMenuDivider(),
+        PopupMenuItem(value: 'copySentence', child: _MenuRow(icon: Icons.content_copy, label: '复制本句')),
+        PopupMenuItem(value: 'copyChapter', child: _MenuRow(icon: Icons.library_books_outlined, label: '复制本章')),
+        PopupMenuItem(value: 'copyAll', child: _MenuRow(icon: Icons.copy_all_outlined, label: '复制全文')),
+        PopupMenuDivider(),
+        PopupMenuItem(value: 'bookmark', child: _MenuRow(icon: Icons.bookmark_add_outlined, label: '在此添加书签')),
+        PopupMenuItem(value: 'fontUp', child: _MenuRow(icon: Icons.text_increase, label: '字号 +1')),
+        PopupMenuItem(value: 'fontDown', child: _MenuRow(icon: Icons.text_decrease, label: '字号 -1')),
+      ],
+    );
+    if (!mounted || selected == null) return;
+    switch (selected) {
+      case 'play':
+        c.player.jumpTo(gi);
+        _scrollToCurrent();
+        break;
+      case 'toggle':
+        if (c.player.playing) {
+          c.player.pause();
+        } else {
+          c.player.play();
+        }
+        break;
+      case 'copySentence':
+        _copyPlain(sentence.text, '本句');
+        break;
+      case 'copyChapter':
+        final ch = book.chapterIndexAt(sentence.start);
+        final start = book.chapters[ch].start;
+        final end = book.chapters[ch].end;
+        _copyPlain(
+          book.fullText.substring(start.clamp(0, book.fullText.length), end.clamp(0, book.fullText.length)),
+          '本章「${book.chapters[ch].title}」',
+        );
+        break;
+      case 'copyAll':
+        _copyPlain(book.fullText, '全文');
+        break;
+      case 'bookmark':
+        c.player.jumpTo(gi, autoplay: false);
+        await _showAddBookmark();
+        break;
+      case 'fontUp':
+        c.setTypography(fontSize: (c.config.fontSize + 1).clamp(12, 40));
+        break;
+      case 'fontDown':
+        c.setTypography(fontSize: (c.config.fontSize - 1).clamp(12, 40));
+        break;
+    }
+    if (mounted) setState(() {});
+  }
+
+  List<_OutlineNode> _outlineNodes(dynamic book) {
+    final roots = <_OutlineNode>[];
+    final stack = <_OutlineNode>[];
+    for (var i = 0; i < book.chapters.length; i++) {
+      final node = _OutlineNode(i, book.chapters[i].level);
+      while (stack.isNotEmpty && stack.last.level >= node.level) {
+        stack.removeLast();
+      }
+      if (stack.isEmpty) {
+        roots.add(node);
+      } else {
+        stack.last.children.add(node);
+      }
+      stack.add(node);
+    }
+    return roots;
+  }
+
+  Widget _buildOutline() {
+    final book = c.book;
+    if (book == null) return const SizedBox.shrink();
+    final textColor = c.config.autoInvertText ? contrastTextOn(c.config.bgColor) : c.config.fgColor;
+    final rows = <Widget>[];
+
+    void walk(List<_OutlineNode> nodes, int depth) {
+      for (final n in nodes) {
+        final ch = book.chapters[n.index];
+        final active = n.index == c.player.chapterIndex;
+        final hasKids = n.children.isNotEmpty;
+        final collapsed = _collapsed.contains(n.index);
+        rows.add(InkWell(
+          key: active ? _outlineCurrentKey : null,
+          onTap: () {
+            c.player.jumpTo(book.sentenceIndexAt(ch.start), autoplay: false);
+            setState(() {});
+          },
+          child: Container(
+            decoration: BoxDecoration(
+              color: active ? Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.55)) : null,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            margin: const EdgeInsets.symmetric(vertical: 1, horizontal: 4),
+            padding: EdgeInsets.fromLTRB(4 + depth * 14, 5, 6, 5),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 18,
+                  child: hasKids
+                      ? InkWell(
+                          borderRadius: BorderRadius.circular(4),
+                          onTap: () => setState(() {
+                            if (!_collapsed.remove(n.index)) _collapsed.add(n.index);
+                          }),
+                          child: Icon(collapsed ? Icons.chevron_right : Icons.expand_more,
+                              size: 16, color: Color(textColor).withAlpha(170)),
+                        )
+                      : null,
+                ),
+                Expanded(
+                  child: Text(
+                    ch.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.35,
+                      fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                      color: Color(textColor).withAlpha(active ? 255 : 210),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ));
+        if (hasKids && !collapsed) walk(n.children, depth + 1);
+      }
+    }
+
+    walk(_outlineNodes(book), 0);
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Color(blendColor(c.config.bgColor, 0xFFFFFF, 0.55)),
+        border: Border(left: BorderSide(color: Colors.black.withAlpha(16))),
+      ),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 6, 6),
+            child: Row(
+              children: [
+                Text('大纲', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Color(textColor))),
+                const SizedBox(width: 6),
+                Text('${book.chapters.length}',
+                    style: TextStyle(fontSize: 11, color: Color(textColor).withAlpha(130))),
+                const Spacer(),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  tooltip: '收起',
+                  icon: Icon(Icons.chevron_left, color: Color(textColor).withAlpha(160)),
+                  onPressed: () => setState(() => _showOutline = false),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: rows.isEmpty
+                ? Center(
+                    child: Text('本书没有章节结构',
+                        style: TextStyle(fontSize: 12, color: Color(textColor).withAlpha(140))),
+                  )
+                : ListView(padding: const EdgeInsets.fromLTRB(0, 6, 0, 40), children: rows),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _gotoHit(int delta) {
+    if (c.searchHits.isEmpty) return;
+    c.searchNext(backwards: delta < 0);
+    final hit = c.currentHit;
+    if (hit != null) _scrollToHit(hit);
+    setState(() {});
+  }
+
+  void _showSearchResults() {
+    final hits = c.searchHits;
+    if (hits.isEmpty) {
+      _toast('没有搜索结果');
+      return;
+    }
+    final book = c.book;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('搜索结果（${hits.length} 处）'),
+        content: SizedBox(
+          width: 560,
+          height: 520,
+          child: ListView.builder(
+            itemCount: hits.length,
+            itemBuilder: (_, i) {
+              final h = hits[i];
+              final chapterTitle = book != null && h.chapter < book.chapters.length
+                  ? book.chapters[h.chapter].title
+                  : '第 ${h.chapter + 1} 章';
+              return ListTile(
+                dense: true,
+                selected: i == c.searchCursor,
+                leading: Text('${i + 1}', style: const TextStyle(fontSize: 11)),
+                title: Text(h.snippet, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+                subtitle: Text('$chapterTitle · 第 ${h.sentence + 1} 句',
+                    maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10.5)),
+                onTap: () {
+                  c.gotoHit(i);
+                  Navigator.pop(ctx);
+                  _scrollToHit(h);
+                  setState(() {});
+                },
+              );
+            },
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭'))],
+      ),
+    );
   }
 
   Future<void> _copyText(String mode) async {
@@ -213,8 +558,10 @@ class _HomePageState extends State<HomePage> {
                 Expanded(
                   child: Row(
                     children: [
-                      if (_showShelf) SizedBox(width: 272, child: _buildShelf()),
+                      if (_showShelf) SizedBox(width: 268, child: _buildShelf()),
                       Expanded(child: _buildReader()),
+                      if (_showOutline && c.book != null && c.book!.chapters.length > 1)
+                        SizedBox(width: 236, child: _buildOutline()),
                     ],
                   ),
                 ),
@@ -256,11 +603,12 @@ class _HomePageState extends State<HomePage> {
     final textColor = c.config.autoInvertText ? contrastTextOn(c.config.bgColor) : c.config.fgColor;
     final book = c.book;
     final chapter = c.player.chapterTitle;
+    final ephemeral = book?.ephemeral ?? false;
     return Container(
       height: 58,
       padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
-        color: Color(blendColor(c.config.bgColor, 0xFFFFFFFF, 0.35)),
+        color: Color(blendColor(c.config.bgColor, 0xFFFFFF, 0.35)),
         border: Border(bottom: BorderSide(color: Colors.black.withAlpha(18))),
       ),
       child: Row(
@@ -275,11 +623,29 @@ class _HomePageState extends State<HomePage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Text(
-                  book?.title ?? 'TTS 朗读器 · Windows 绿色版',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Color(textColor)),
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        book?.title ?? 'TTS 朗读器 · Windows 绿色版',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Color(textColor)),
+                      ),
+                    ),
+                    if (ephemeral) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFE8A33D).withAlpha(38),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: const Text('临时 · 不入书架',
+                            style: TextStyle(fontSize: 10, color: Color(0xFF9A6512))),
+                      ),
+                    ],
+                  ],
                 ),
                 if (book != null)
                   GestureDetector(
@@ -294,35 +660,91 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
+          if (book != null)
+            IconButton(
+              tooltip: _showOutline ? '收起大纲' : '展开大纲',
+              icon: Icon(
+                _showOutline ? Icons.account_tree : Icons.account_tree_outlined,
+                size: 19,
+                color: _showOutline ? const Color(0xFF2E6B5E) : Color(textColor),
+              ),
+              onPressed: () => setState(() => _showOutline = !_showOutline),
+            ),
           SizedBox(
-            width: 190,
+            width: 214,
             child: TextField(
               controller: _searchCtrl,
               style: const TextStyle(fontSize: 12.5),
+              textInputAction: TextInputAction.search,
               decoration: InputDecoration(
                 isDense: true,
                 hintText: '全文搜索',
                 prefixIcon: const Icon(Icons.search, size: 18),
                 suffixIcon: _searchCtrl.text.isEmpty
                     ? null
-                    : IconButton(
-                        icon: const Icon(Icons.close, size: 16),
-                        onPressed: () {
-                          _searchCtrl.clear();
-                          c.search('');
-                          setState(() {});
-                        },
+                    : Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (c.searchHits.isNotEmpty)
+                            _tinyIcon(
+                              icon: Icons.list_alt,
+                              tooltip: '结果列表',
+                              onTap: _showSearchResults,
+                            ),
+                          _tinyIcon(
+                            icon: Icons.close,
+                            tooltip: '清除',
+                            onTap: () {
+                              _searchDebounce?.cancel();
+                              _searchCtrl.clear();
+                              c.search('');
+                              setState(() {});
+                            },
+                          ),
+                        ],
                       ),
                 border: OutlineInputBorder(borderRadius: BorderRadius.circular(20)),
                 contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               ),
               onChanged: (v) {
-                c.search(v);
+                _searchDebounce?.cancel();
+                _searchDebounce = Timer(const Duration(milliseconds: 220), () {
+                  if (mounted) {
+                    c.search(v);
+                    if (c.currentHit == null && c.searchHits.isNotEmpty) c.searchNext();
+                    setState(() {});
+                    final hit = c.currentHit;
+                    if (hit != null) _scrollToHit(hit);
+                  }
+                });
                 setState(() {});
               },
-              onSubmitted: (v) => c.search(v),
+              onSubmitted: (v) {
+                _searchDebounce?.cancel();
+                c.search(v);
+                if (c.currentHit == null && c.searchHits.isNotEmpty) c.searchNext();
+                final hit = c.currentHit;
+                if (hit != null) _scrollToHit(hit);
+                setState(() {});
+              },
             ),
           ),
+          IconButton(
+            tooltip: '上一处',
+            icon: const Icon(Icons.keyboard_arrow_up, size: 20),
+            onPressed: c.searchHits.isEmpty ? null : () => _gotoHit(-1),
+          ),
+          IconButton(
+            tooltip: '下一处',
+            icon: const Icon(Icons.keyboard_arrow_down, size: 20),
+            onPressed: c.searchHits.isEmpty ? null : () => _gotoHit(1),
+          ),
+          if (c.searchHits.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 2),
+              child: Text('${c.searchCursor < 0 ? 0 : c.searchCursor + 1}/${c.searchHits.length}',
+                  style: TextStyle(fontSize: 11, color: Color(textColor).withAlpha(170))),
+            ),
           PopupMenuButton<String>(
             tooltip: '复制文本',
             icon: const Icon(Icons.copy_all_outlined, size: 20),
@@ -335,22 +757,6 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
           IconButton(
-            tooltip: '上一处',
-            icon: const Icon(Icons.keyboard_arrow_up, size: 20),
-            onPressed: c.searchHits.isEmpty ? null : () => c.searchNext(backwards: true),
-          ),
-          IconButton(
-            tooltip: '下一处',
-            icon: const Icon(Icons.keyboard_arrow_down, size: 20),
-            onPressed: c.searchHits.isEmpty ? null : () => c.searchNext(),
-          ),
-          if (c.searchHits.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(right: 4),
-              child: Text('${c.searchCursor + 1}/${c.searchHits.length}',
-                  style: TextStyle(fontSize: 11, color: Color(textColor).withAlpha(170))),
-            ),
-          IconButton(
             tooltip: '书签',
             icon: const Icon(Icons.bookmarks_outlined, size: 20),
             onPressed: _showBookmarks,
@@ -360,7 +766,30 @@ class _HomePageState extends State<HomePage> {
             icon: const Icon(Icons.settings_outlined, size: 20),
             onPressed: () => showDialog<void>(context: context, builder: (_) => SettingsDialog(controller: c)),
           ),
+          if (ephemeral)
+            IconButton(
+              tooltip: '结束临时阅读',
+              icon: const Icon(Icons.close, size: 20),
+              onPressed: () async {
+                await c.closeBook();
+                if (mounted) setState(() {});
+              },
+            ),
         ],
+      ),
+    );
+  }
+
+  Widget _tinyIcon({required IconData icon, required String tooltip, required VoidCallback onTap}) {
+    return Tooltip(
+      message: tooltip,
+      child: InkResponse(
+        radius: 12,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Icon(icon, size: 15, color: Colors.black54),
+        ),
       ),
     );
   }
@@ -369,28 +798,34 @@ class _HomePageState extends State<HomePage> {
 
   Widget _buildShelf() {
     final textColor = c.config.autoInvertText ? contrastTextOn(c.config.bgColor) : c.config.fgColor;
+    final cardBg = Color(blendColor(c.config.bgColor, 0xFFFFFF, 0.62));
+    final cardText = Color(contrastTextOn(cardBg.value));
+    final accent = Color(c.config.highlightColor);
     return Container(
       decoration: BoxDecoration(
-        color: Color(blendColor(c.config.bgColor, 0x000000, 0.04)),
+        color: Color(blendColor(c.config.bgColor, 0x000000, 0.05)),
         border: Border(right: BorderSide(color: Colors.black.withAlpha(16))),
       ),
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 8, 6),
+            padding: const EdgeInsets.fromLTRB(14, 12, 6, 6),
             child: Row(
               children: [
-                Text('书架 (${c.shelf.length})',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Color(textColor))),
+                Text('书架', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Color(textColor))),
+                const SizedBox(width: 6),
+                Text('${c.shelf.length}', style: TextStyle(fontSize: 11, color: Color(textColor).withAlpha(130))),
                 const Spacer(),
                 IconButton(
                   tooltip: '打开文件',
-                  icon: const Icon(Icons.add, size: 19),
+                  iconSize: 19,
+                  icon: Icon(Icons.add, color: Color(textColor)),
                   onPressed: _pickFile,
                 ),
                 IconButton(
-                  tooltip: '导入剪贴板',
-                  icon: const Icon(Icons.content_paste_go, size: 18),
+                  tooltip: '临时阅读剪贴板（不入书架）',
+                  iconSize: 18,
+                  icon: Icon(Icons.content_paste_go, color: Color(textColor)),
                   onPressed: _importClipboard,
                 ),
               ],
@@ -401,64 +836,96 @@ class _HomePageState extends State<HomePage> {
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(18),
-                      child: Text('拖入 TXT / MD / EPUB\n或点击 + 打开文件',
+                      child: Text('拖入 TXT / MD / EPUB\n或点击 + 打开文件\n\n剪贴板按钮可临时读一段文字',
                           textAlign: TextAlign.center,
                           style: TextStyle(fontSize: 12.5, height: 1.7, color: Color(textColor).withAlpha(150))),
                     ),
                   )
-                : ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 120),
+                : ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(10, 4, 10, 140),
                     itemCount: c.shelf.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
                     itemBuilder: (context, i) {
                       final e = c.shelf[i];
                       final active = c.book?.id == e.id;
-                      return Material(
-                        color: active ? Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.35)) : Colors.transparent,
-                        borderRadius: BorderRadius.circular(8),
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(8),
-                          onTap: () => c.openShelf(e),
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(8, 8, 4, 8),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(e.title,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                                              color: Color(textColor))),
-                                    ),
-                                    IconButton(
-                                      visualDensity: VisualDensity.compact,
-                                      iconSize: 15,
-                                      tooltip: '移出书架',
-                                      icon: Icon(Icons.close, color: Color(textColor).withAlpha(120)),
-                                      onPressed: () => c.removeShelf(e.id),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(2),
-                                  child: LinearProgressIndicator(
-                                    value: e.progress,
-                                    minHeight: 3,
-                                    backgroundColor: Colors.black.withAlpha(12),
+                      return Container(
+                        decoration: BoxDecoration(
+                          color: active ? Color(blendColor(c.config.bgColor, 0xFFFFFF, 0.86)) : cardBg,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: active ? accent : cardText.withAlpha(22),
+                            width: active ? 1.4 : 1,
+                          ),
+                          boxShadow: [
+                            BoxShadow(color: Colors.black.withAlpha(active ? 16 : 8), blurRadius: active ? 8 : 4, offset: const Offset(0, 2)),
+                          ],
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Container(width: 4, color: active ? accent : accent.withAlpha(60)),
+                              Expanded(
+                              child: InkWell(
+                                onTap: () => c.openShelf(e),
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(10, 10, 4, 10),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              e.title,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 12.5,
+                                                height: 1.3,
+                                                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                                color: cardText,
+                                              ),
+                                            ),
+                                          ),
+                                          if (active)
+                                            Container(
+                                              margin: const EdgeInsets.only(left: 4),
+                                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                              decoration: BoxDecoration(color: accent.withAlpha(30), borderRadius: BorderRadius.circular(3)),
+                                              child: Text('在读', style: TextStyle(fontSize: 9.5, color: cardText.withAlpha(220))),
+                                            ),
+                                          IconButton(
+                                            visualDensity: VisualDensity.compact,
+                                            iconSize: 14,
+                                            tooltip: '移出书架',
+                                            icon: Icon(Icons.close, color: cardText.withAlpha(110)),
+                                            onPressed: () => c.removeShelf(e.id),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 8),
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(2),
+                                        child: LinearProgressIndicator(
+                                          value: e.progress.clamp(0.0, 1.0),
+                                          minHeight: 3,
+                                          backgroundColor: cardText.withAlpha(24),
+                                          valueColor: AlwaysStoppedAnimation<Color>(accent),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        '${(e.progress * 100).toStringAsFixed(0)}%  ·  ${e.format.toUpperCase()}  ·  ${formatFileSize(e.size)}',
+                                        style: TextStyle(fontSize: 10, color: cardText.withAlpha(150)),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '${(e.progress * 100).toStringAsFixed(0)}% · ${e.format.toUpperCase()} · ${formatFileSize(e.size)}',
-                                  style: TextStyle(fontSize: 10, color: Color(textColor).withAlpha(130)),
-                                ),
-                              ],
-                            ),
+                              ),
+                              ),
+                            ],
                           ),
                         ),
                       );
@@ -525,25 +992,45 @@ class _HomePageState extends State<HomePage> {
       letterSpacing: 0.2,
     );
     final currentColor = Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.78));
-    final hitColor = Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.34));
+    final hitColor = Color(blendColor(0xFFF2C94C, c.config.bgColor, 0.30));
+    final hits = _hitsBySentence;
 
     final spans = <TextSpan>[];
     final entries = <MapEntry<int, String>>[];
     for (final gi in idxs) {
       final s = book.sentences[gi];
       final isCurrent = gi == c.player.index;
-      final isHit = _hits.contains(gi);
       TextStyle st = baseStyle;
       if (isCurrent) {
         st = st.copyWith(
           backgroundColor: currentColor,
           fontWeight: FontWeight.w600,
-          color: Color(contrastTextOn(blendColor(c.config.highlightColor, c.config.bgColor, 0.78))),
+          color: Color(contrastTextOn(currentColor.value)),
         );
-      } else if (isHit) {
-        st = st.copyWith(backgroundColor: hitColor);
       }
-      spans.add(TextSpan(text: s.text, style: st));
+      final ranges = hits[gi];
+      if (ranges == null || ranges.isEmpty) {
+        spans.add(TextSpan(text: s.text, style: st));
+      } else {
+        var cursor = 0;
+        for (final r in ranges) {
+          final a = r[0].clamp(0, s.text.length);
+          final z = r[1].clamp(a, s.text.length);
+          if (a > cursor) spans.add(TextSpan(text: s.text.substring(cursor, a), style: st));
+          if (z > a) {
+            spans.add(TextSpan(
+              text: s.text.substring(a, z),
+              style: st.copyWith(
+                backgroundColor: isCurrent ? Color(blendColor(0xFFF2C94C, currentColor.value, 0.55)) : hitColor,
+                fontWeight: FontWeight.w700,
+                color: Color(contrastTextOn((isCurrent ? Color(blendColor(0xFFF2C94C, currentColor.value, 0.55)) : hitColor).value)),
+              ),
+            ));
+          }
+          cursor = z;
+        }
+        if (cursor < s.text.length) spans.add(TextSpan(text: s.text.substring(cursor), style: st));
+      }
       entries.add(MapEntry(gi, s.text));
     }
 
@@ -561,23 +1048,13 @@ class _HomePageState extends State<HomePage> {
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTapUp: (details) {
-              final painter = TextPainter(
-                text: TextSpan(style: baseStyle, children: spans),
-                textDirection: TextDirection.ltr,
-                maxLines: null,
-              )..layout(maxWidth: constraints.maxWidth);
-              final pos = painter.getPositionForOffset(details.localPosition);
-              var acc = 0;
-              for (final e in entries) {
-                acc += e.value.length;
-                if (pos.offset <= acc) {
-                  c.player.jumpTo(e.key);
-                  return;
-                }
-              }
-              if (entries.isNotEmpty) c.player.jumpTo(entries.last.key);
+              final gi = _sentenceAt(details.localPosition, constraints.maxWidth, baseStyle, spans, entries);
+              if (gi != null) c.player.jumpTo(gi);
             },
-            onSecondaryTap: () => _showAddBookmark(),
+            onSecondaryTapDown: (details) {
+              final gi = _sentenceAt(details.localPosition, constraints.maxWidth, baseStyle, spans, entries);
+              if (gi != null) _showParagraphMenu(gi, details.globalPosition);
+            },
             child: Text.rich(
               TextSpan(style: baseStyle, children: spans),
               textAlign: TextAlign.justify,
@@ -728,7 +1205,13 @@ class _HomePageState extends State<HomePage> {
   }
 
   String _voiceShortName(String voice) {
-    if (voice.isEmpty) return '音色';
+    if (voice.isEmpty) return '发音人';
+    for (final v in c.config.voices) {
+      if (v.voiceId == voice && v.engineId == c.config.activeEngineId) return v.name;
+    }
+    if (c.config.activeEngine?.kind == EngineKind.fish) {
+      return voice.length > 10 ? 'Fish ${voice.substring(0, 8)}…' : 'Fish $voice';
+    }
     final parts = voice.split('-');
     return parts.length >= 3 ? parts.last.replaceAll('Neural', '') : voice;
   }
@@ -736,30 +1219,52 @@ class _HomePageState extends State<HomePage> {
   // ── 弹窗：语速 ──
 
   void _showSpeedMenu() {
-    final speeds = <double>[0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-    showModalBottomSheet<void>(
+    var v = c.player.speed;
+    showDialog<void>(
       context: context,
-      builder: (_) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(padding: EdgeInsets.all(12), child: Text('朗读倍速', style: TextStyle(fontWeight: FontWeight.w600))),
-            Wrap(
-              spacing: 8,
-              children: speeds.map((s) {
-                final active = (c.player.speed - s).abs() < 0.01;
-                return ChoiceChip(
-                  label: Text('${s}x'),
-                  selected: active,
-                  onSelected: (_) {
-                    c.player.setSpeed(s);
-                    Navigator.pop(context);
-                  },
-                );
-              }).toList(),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('朗读倍速'),
+          content: SizedBox(
+            width: 380,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Slider(
+                        value: v.clamp(0.5, 3.0).toDouble(),
+                        min: 0.5,
+                        max: 3.0,
+                        divisions: 50,
+                        label: '${v.toStringAsFixed(2)}x',
+                        onChanged: (x) {
+                          setLocal(() => v = x);
+                          c.player.setSpeed(x);
+                        },
+                      ),
+                    ),
+                    Text('${v.toStringAsFixed(2)}x', style: const TextStyle(fontSize: 13)),
+                  ],
+                ),
+                Wrap(
+                  spacing: 8,
+                  children: [0.75, 1.25, 1.5, 1.75, 2.0].map((x) {
+                    return ActionChip(
+                      label: Text('${x}x', style: const TextStyle(fontSize: 11.5)),
+                      onPressed: () {
+                        setLocal(() => v = x);
+                        c.player.setSpeed(x);
+                      },
+                    );
+                  }).toList(),
+                ),
+              ],
             ),
-            const SizedBox(height: 12),
-          ],
+          ),
+          actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('完成'))],
         ),
       ),
     );
@@ -817,9 +1322,7 @@ class _HomePageState extends State<HomePage> {
         controller: c,
         engineConfig: cfg,
         onPicked: (voice) {
-          cfg.voice = voice;
           c.player.setVoice(voice);
-          ConfigStore.instance.scheduleSave();
         },
       ),
     );
@@ -992,18 +1495,47 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-// ══════════════════════════════ 音色选择 ══════════════════════════════
+class _MenuRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  const _MenuRow({required this.icon, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 16),
+        const SizedBox(width: 10),
+        Text(label, style: const TextStyle(fontSize: 12.5)),
+      ],
+    );
+  }
+}
+
+class _OutlineNode {
+  final int index;
+  final int level;
+  final List<_OutlineNode> children = <_OutlineNode>[];
+  _OutlineNode(this.index, this.level);
+}
+
+// ══════════════════════════════ 发音设置 ══════════════════════════════
 
 class VoicePickerDialog extends StatefulWidget {
   final ReaderController controller;
   final EngineConfig engineConfig;
   final ValueChanged<String> onPicked;
+  final bool showEngineSwitch;
+  final bool showSpeed;
 
   const VoicePickerDialog({
     super.key,
     required this.controller,
     required this.engineConfig,
     required this.onPicked,
+    this.showEngineSwitch = true,
+    this.showSpeed = true,
   });
 
   @override
@@ -1011,49 +1543,133 @@ class VoicePickerDialog extends StatefulWidget {
 }
 
 class _VoicePickerDialogState extends State<VoicePickerDialog> {
+  late String _engineId;
+  late double _speed;
+  AudioSink? _previewSink;
   final TextEditingController _filter = TextEditingController();
-  late final TextEditingController _customCtrl = TextEditingController(text: widget.engineConfig.voice);
-  List<Map<String, dynamic>> _fishModels = <Map<String, dynamic>>[];
-  bool _loading = false;
-  String _custom = '';
+  final TextEditingController _fishId = TextEditingController();
+  final TextEditingController _custom = TextEditingController();
+  final TextEditingController _addName = TextEditingController();
+  final TextEditingController _addId = TextEditingController();
+  Map<String, dynamic>? _fishInfo;
+  bool _fishLoading = false;
+  bool _previewing = false;
 
   @override
   void initState() {
     super.initState();
-    _custom = widget.engineConfig.voice;
+    _engineId = widget.engineConfig.id;
+    _speed = widget.controller.player.speed;
+    if (widget.engineConfig.kind == EngineKind.fish) {
+      _fishId.text = widget.engineConfig.voice;
+    }
+    _custom.text = widget.engineConfig.voice;
   }
 
   @override
   void dispose() {
     _filter.dispose();
-    _customCtrl.dispose();
+    _fishId.dispose();
+    _custom.dispose();
+    _addName.dispose();
+    _addId.dispose();
+    _previewSink?.dispose();
     super.dispose();
   }
 
-  Future<void> _fetchFish() async {
-    setState(() => _loading = true);
-    final engine = FishEngine(widget.engineConfig);
-    try {
-      final models = await engine.fetchModels();
-      setState(() => _fishModels = models);
-      if (models.isEmpty) _toast('没有拉取到模型，检查 Key 与网络');
-    } catch (e) {
-      _toast('拉取失败：$e');
-    } finally {
-      if (mounted) setState(() => _loading = false);
+  EngineConfig get _cfg {
+    for (final e in widget.controller.config.engines) {
+      if (e.id == _engineId) return e;
     }
+    return widget.engineConfig;
   }
 
   void _toast(String m) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m), duration: const Duration(seconds: 2)));
+  }
+
+  void _use(String voiceId, [String? label]) {
+    if (voiceId.trim().isEmpty) {
+      _toast('发音人 ID 不能为空');
+      return;
+    }
+    widget.onPicked(voiceId.trim());
+    if (widget.showEngineSwitch) {
+      widget.controller.selectVoice(_engineId, voiceId.trim());
+      widget.controller.switchEngine(_engineId);
+    }
+    setState(() {});
+    _toast('已使用${label == null ? '' : '「$label」'}，当前 ${_cfg.name}');
+  }
+
+  Future<void> _preview(String voiceId, String label) async {
+    if (_previewing) return;
+    setState(() => _previewing = true);
+    try {
+      final engine = EngineFactory.create(_cfg);
+      final bytes = await engine.synthesize(
+        text: '你好，我是$label。现在用这个声音给你朗读一段文字。',
+        voice: voiceId,
+        speed: _speed,
+      );
+      final sink = _previewSink ??= AudioSink();
+      await sink.playBytes(bytes);
+    } catch (e) {
+      _toast('试听失败：$e');
+    } finally {
+      if (mounted) setState(() => _previewing = false);
+    }
+  }
+
+  Future<void> _queryFish() async {
+    final id = _fishId.text.trim();
+    if (id.isEmpty) {
+      _toast('请先填写 Fish 发音人 ID');
+      return;
+    }
+    setState(() {
+      _fishLoading = true;
+      _fishInfo = null;
+    });
+    try {
+      final engine = FishEngine(_cfg);
+      final info = await engine.modelInfo(id);
+      setState(() => _fishInfo = info);
+      if (info.isEmpty) _toast('没有查到这个发音人，请核对 ID');
+    } catch (e) {
+      _toast('查询失败：$e');
+    } finally {
+      if (mounted) setState(() => _fishLoading = false);
+    }
+  }
+
+  Future<void> _renameVoice(VoiceEntry v) async {
+    final ctrl = TextEditingController(text: v.name);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('修改发音人名称'),
+        content: TextField(controller: ctrl, autofocus: true, decoration: const InputDecoration(border: OutlineInputBorder())),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('保存')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      widget.controller.renameVoice(v.id, ctrl.text.trim());
+      setState(() {});
+    }
+    ctrl.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final kind = widget.engineConfig.kind;
+    final kind = _cfg.kind;
+    final voices = widget.controller.config.voicesOf(_engineId);
     final query = _filter.text.trim().toLowerCase();
-    final voices = defaultMsVoices46.where((v) {
+    final msVoices = defaultMsVoices46.where((v) {
       if (query.isEmpty) return true;
       return v.shortName.toLowerCase().contains(query) ||
           v.tag.toLowerCase().contains(query) ||
@@ -1061,129 +1677,359 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
           v.locale.toLowerCase().contains(query);
     }).toList();
     if (kind == EngineKind.microsoft) {
-      // 当前发音人置顶
-      voices.sort((a, b) {
-        final av = widget.engineConfig.voice == a.shortName ? 0 : 1;
-        final bv = widget.engineConfig.voice == b.shortName ? 0 : 1;
+      msVoices.sort((a, b) {
+        final av = _cfg.voice == a.shortName ? 0 : 1;
+        final bv = _cfg.voice == b.shortName ? 0 : 1;
         return av - bv;
       });
     }
 
+    final media = MediaQuery.of(context).size;
+    final dialogHeight = math.min(560.0, math.max(400.0, media.height - 200));
     return AlertDialog(
-      title: Row(
-        children: [
-          const Text('发音人'),
-          const Spacer(),
-          if (kind == EngineKind.fish)
-            TextButton.icon(
-              onPressed: _loading ? null : _fetchFish,
-              icon: const Icon(Icons.cloud_download_outlined, size: 16),
-              label: const Text('拉取模型'),
-            ),
-        ],
-      ),
+      title: const Text('发音设置'),
       content: SizedBox(
-        width: 520,
-        height: 480,
+        width: 700,
+        height: dialogHeight,
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (kind == EngineKind.microsoft)
-              TextField(
-                controller: _filter,
-                decoration: const InputDecoration(
-                  isDense: true,
-                  hintText: '搜索音色 / 语言',
-                  prefixIcon: Icon(Icons.search, size: 18),
-                  border: OutlineInputBorder(),
-                ),
-                onChanged: (_) => setState(() {}),
+            if (widget.showEngineSwitch)
+              Row(
+                children: [
+                  const SizedBox(width: 42, child: Text('引擎', style: TextStyle(fontSize: 12.5))),
+                  DropdownButton<String>(
+                    value: _engineId,
+                    isDense: true,
+                    items: [
+                      for (final e in widget.controller.config.engines)
+                        if (e.enabled)
+                          DropdownMenuItem(value: e.id, child: Text('${e.name}（${_kindLabel(e.kind)}）', style: const TextStyle(fontSize: 12.5))),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      widget.controller.switchEngine(v);
+                      setState(() {
+                        _engineId = v;
+                        _fishInfo = null;
+                        _fishId.text = _cfg.voice;
+                        _custom.text = _cfg.voice;
+                      });
+                    },
+                  ),
+                  const SizedBox(width: 12),
+                  if (_cfg.id == widget.controller.config.activeEngineId)
+                    const Chip(label: Text('当前朗读引擎', style: TextStyle(fontSize: 10.5)), visualDensity: VisualDensity.compact, padding: EdgeInsets.zero),
+                ],
               ),
-            if (kind == EngineKind.microsoft) const SizedBox(height: 8),
-            Expanded(
-              child: kind == EngineKind.microsoft
-                  ? ListView.builder(
+            if (widget.showSpeed)
+              Row(
+                children: [
+                  const SizedBox(width: 42, child: Text('语速', style: TextStyle(fontSize: 12.5))),
+                  Expanded(
+                    child: Slider(
+                      value: _speed.clamp(0.5, 3.0).toDouble(),
+                      min: 0.5,
+                      max: 3.0,
+                      divisions: 50,
+                      label: '${_speed.toStringAsFixed(2)}x',
+                      onChanged: (v) {
+                        setState(() => _speed = v);
+                        widget.controller.player.setSpeed(v);
+                      },
+                    ),
+                  ),
+                  Text('${_speed.toStringAsFixed(2)}x', style: const TextStyle(fontSize: 12.5)),
+                ],
+              ),
+            const Divider(height: 14),
+            Expanded(child: _buildEnginePane(kind, msVoices)),
+            const Divider(height: 14),
+            Row(
+              children: [
+                Text('我的发音人 · ${_cfg.name}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                const SizedBox(width: 6),
+                Text('${voices.length}', style: const TextStyle(fontSize: 10.5, color: Colors.black45)),
+                const Spacer(),
+                SizedBox(
+                  width: 110,
+                  child: TextField(
+                    controller: _addName,
+                    style: const TextStyle(fontSize: 11.5),
+                    decoration: const InputDecoration(isDense: true, hintText: '名称', border: OutlineInputBorder()),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                SizedBox(
+                  width: 200,
+                  child: TextField(
+                    controller: _addId,
+                    style: const TextStyle(fontSize: 11.5),
+                    decoration: const InputDecoration(isDense: true, hintText: '发音人 ID / voice', border: OutlineInputBorder()),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  tooltip: '添加为我的发音人',
+                  icon: const Icon(Icons.add_circle_outline, size: 19),
+                  onPressed: () {
+                    final id = _addId.text.trim();
+                    if (id.isEmpty) {
+                      _toast('请填写发音人 ID');
+                      return;
+                    }
+                    widget.controller.addVoice(_addName.text, id, engineId: _engineId);
+                    _addName.clear();
+                    _addId.clear();
+                    setState(() {});
+                  },
+                ),
+              ],
+            ),
+            SizedBox(
+              height: 132,
+              child: voices.isEmpty
+                  ? Center(
+                      child: Text('还没有保存的发音人，可在上方选中后点「收藏」',
+                          style: TextStyle(fontSize: 11.5, color: Colors.black.withAlpha(120))),
+                    )
+                  : ListView.builder(
                       itemCount: voices.length,
-                      itemBuilder: (context, i) {
+                      itemBuilder: (ctx, i) {
                         final v = voices[i];
-                        final active = widget.engineConfig.voice == v.shortName;
+                        final active = _cfg.voice == v.voiceId;
                         return ListTile(
                           dense: true,
+                          visualDensity: VisualDensity.compact,
                           selected: active,
-                          title: Text(v.shortName, style: const TextStyle(fontSize: 13)),
-                          subtitle: Text(v.title, style: const TextStyle(fontSize: 11)),
-                          trailing: IconButton(
-                            tooltip: '试听',
-                            icon: const Icon(Icons.play_circle_outline, size: 20),
-                            onPressed: () {
-                              widget.controller.player.previewVoice(
-                                '你好，我是${v.tag}音色，很高兴为你朗读。',
-                                voiceOverride: v.shortName,
-                              );
-                            },
-                          ),
-                          onTap: () {
-                            widget.onPicked(v.shortName);
-                            Navigator.pop(context);
-                          },
-                        );
-                      },
-                    )
-                  : kind == EngineKind.fish
-                      ? ListView(
-                          children: [
-                            ListTile(
-                              dense: true,
-                              leading: const Icon(Icons.memory),
-                              title: const Text('使用配置中的模型名'),
-                              subtitle: Text(widget.engineConfig.fishModel),
-                              onTap: () {
-                                widget.onPicked(widget.engineConfig.fishModel);
-                                Navigator.pop(context);
-                              },
-                            ),
-                            const Divider(),
-                            for (final m in _fishModels)
-                              ListTile(
-                                dense: true,
-                                title: Text(asString(m['title']), style: const TextStyle(fontSize: 13)),
-                                subtitle: Text('${asString(m['id'])}\n${asString(m['tags'])}',
-                                    style: const TextStyle(fontSize: 10.5)),
-                                onTap: () {
-                                  widget.onPicked(asString(m['id']));
-                                  Navigator.pop(context);
-                                },
-                              ),
-                          ],
-                        )
-                      : Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Column(
+                          title: Text(v.name, style: const TextStyle(fontSize: 12.5)),
+                          subtitle: Text(v.voiceId, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10)),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              TextField(
-                                controller: _customCtrl,
-                                decoration: const InputDecoration(
-                                  labelText: '音色 / voice 参数',
-                                  helperText: '该值将替换模板中的 {{voice}}',
-                                  border: OutlineInputBorder(),
-                                ),
-                                onChanged: (v) => _custom = v,
+                              IconButton(
+                                tooltip: '试听',
+                                iconSize: 18,
+                                icon: const Icon(Icons.play_circle_outline),
+                                onPressed: _previewing ? null : () => _preview(v.voiceId, v.name),
                               ),
-                              const SizedBox(height: 16),
-                              FilledButton(
-                                onPressed: () {
-                                  widget.onPicked(_custom.trim().isEmpty ? 'default' : _custom.trim());
-                                  Navigator.pop(context);
+                              TextButton(onPressed: () => _use(v.voiceId, v.name), child: const Text('使用', style: TextStyle(fontSize: 11.5))),
+                              PopupMenuButton<String>(
+                                tooltip: '更多',
+                                iconSize: 17,
+                                onSelected: (act) {
+                                  if (act == 'rename') {
+                                    _renameVoice(v);
+                                  } else if (act == 'delete') {
+                                    widget.controller.removeVoice(v.id);
+                                    setState(() {});
+                                  }
                                 },
-                                child: const Text('使用该音色'),
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(value: 'rename', child: Text('修改名称')),
+                                  PopupMenuItem(value: 'delete', child: Text('删除')),
+                                ],
                               ),
                             ],
                           ),
-                        ),
+                        );
+                      },
+                    ),
             ),
           ],
         ),
       ),
-      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('完成'))],
+    );
+  }
+
+  String _kindLabel(EngineKind k) {
+    switch (k) {
+      case EngineKind.microsoft:
+        return '微软';
+      case EngineKind.fish:
+        return 'Fish';
+      case EngineKind.custom:
+        return '自定义';
+    }
+  }
+
+  Widget _buildEnginePane(EngineKind kind, List<MsVoice> msVoices) {
+    if (kind == EngineKind.microsoft) {
+      return Column(
+        children: [
+          TextField(
+            controller: _filter,
+            decoration: const InputDecoration(
+              isDense: true,
+              hintText: '搜索：音色名 / 标签 / 语言，例如 晓晓、news、zh-CN',
+              prefixIcon: Icon(Icons.search, size: 18),
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: ListView.builder(
+              itemCount: msVoices.length,
+              itemBuilder: (context, i) {
+                final v = msVoices[i];
+                final active = _cfg.voice == v.shortName;
+                return ListTile(
+                  dense: true,
+                  visualDensity: VisualDensity.compact,
+                  selected: active,
+                  title: Row(
+                    children: [
+                      Text(v.shortName, style: const TextStyle(fontSize: 12.5)),
+                      const SizedBox(width: 6),
+                      Text(v.locale, style: const TextStyle(fontSize: 10, color: Colors.black45)),
+                      if (active) ...[
+                        const SizedBox(width: 6),
+                        const Icon(Icons.check_circle, size: 13, color: Color(0xFF2E6B5E)),
+                      ],
+                    ],
+                  ),
+                  subtitle: Text(v.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10.5)),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: '试听',
+                        iconSize: 18,
+                        icon: const Icon(Icons.play_circle_outline),
+                        onPressed: _previewing ? null : () => _preview(v.shortName, v.tag),
+                      ),
+                      IconButton(
+                        tooltip: '收藏为我的发音人',
+                        iconSize: 17,
+                        icon: const Icon(Icons.star_border),
+                        onPressed: () {
+                          widget.controller.addVoice('${v.tag}（${v.locale}）', v.shortName, note: v.title, engineId: _engineId);
+                          setState(() {});
+                          _toast('已收藏「${v.tag}」');
+                        },
+                      ),
+                      TextButton(onPressed: () => _use(v.shortName, v.tag), child: const Text('使用', style: TextStyle(fontSize: 11.5))),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (kind == EngineKind.fish) {
+      final info = _fishInfo;
+      final title = info == null ? '' : asString(info['title']);
+      final tags = info == null ? '' : (info['tags'] is List ? (info['tags'] as List).join('、') : asString(info['tags']));
+      return SingleChildScrollView(
+        child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _fishId,
+                  style: const TextStyle(fontSize: 12.5),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    labelText: 'Fish 发音人 ID',
+                    hintText: '填入 reference_id，例如 a688f2129bea41d1ae6042462892ecf8',
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonalIcon(
+                onPressed: _fishLoading ? null : _queryFish,
+                icon: const Icon(Icons.travel_explore, size: 16),
+                label: Text(_fishLoading ? '查询中…' : '查询名称与标签'),
+              ),
+              const SizedBox(width: 6),
+              IconButton(
+                tooltip: '使用该 ID',
+                icon: const Icon(Icons.check_circle_outline, color: Color(0xFF2E6B5E)),
+                onPressed: () => _use(_fishId.text, title.isEmpty ? null : title),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF4F6F5),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.black12),
+            ),
+            child: info == null
+                ? const Text('填入发音人 ID 后点「查询名称与标签」，可回查该发音人的名称、标签与样音信息。',
+                    style: TextStyle(fontSize: 11.5, color: Colors.black54))
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title.isEmpty ? '（无名称）' : title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 3),
+                      Text(tags.isEmpty ? '（无标签）' : tags, style: const TextStyle(fontSize: 11, color: Colors.black54)),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          IconButton(
+                            tooltip: '试听该发音人',
+                            iconSize: 18,
+                            icon: const Icon(Icons.play_circle_outline),
+                            onPressed: _previewing ? null : () => _preview(_fishId.text.trim(), title.isEmpty ? 'Fish 发音人' : title),
+                          ),
+                          const SizedBox(width: 4),
+                          TextButton(
+                            onPressed: () {
+                              widget.controller.addVoice(
+                                title.isEmpty ? _fishId.text.trim() : title,
+                                _fishId.text.trim(),
+                                note: tags,
+                                engineId: _engineId,
+                              );
+                              setState(() {});
+                              _toast('已加入我的发音人');
+                            },
+                            child: const Text('收藏', style: TextStyle(fontSize: 11.5)),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+          ),
+          const SizedBox(height: 8),
+          const Text('说明：Fish Audio 的「发音人」就是模型 ID（reference_id）。软件不会去拉取一堆用不了的公开模型；只有你填入 ID，才会回查它的名称和标签。',
+              style: TextStyle(fontSize: 11, color: Colors.black54, height: 1.6)),
+        ],
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          controller: _custom,
+          style: const TextStyle(fontSize: 12.5),
+          decoration: const InputDecoration(
+            isDense: true,
+            labelText: 'voice 参数',
+            helperText: '该值会替换自定义请求模板中的 {{voice}}',
+            border: OutlineInputBorder(),
+          ),
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 10),
+        FilledButton(onPressed: () => _use(_custom.text, null), child: const Text('使用该 voice')),
+        const Spacer(),
+      ],
     );
   }
 }
@@ -1439,6 +2285,25 @@ class _SettingsDialogState extends State<SettingsDialog> {
             c.setTypography(lineHeight: v);
             setState(() {});
           }),
+          const Divider(height: 26),
+          const _SectionTitle('朗读节奏'),
+          _slider('语速 ${cfg.speed.toStringAsFixed(2)}x', cfg.speed, 0.5, 3.0, (v) {
+            c.player.setSpeed(v);
+            setState(() {});
+          }),
+          _slider('语句间隔 ${cfg.sentenceGapMs} ms', cfg.sentenceGapMs.toDouble(), 0, 2000, (v) {
+            c.setSentenceGap(v.round());
+            setState(() {});
+          }),
+          _slider('并发预读 ${cfg.prefetchDepth} 句', cfg.prefetchDepth.toDouble(), 3, 10, (v) {
+            c.setPrefetchDepth(v.round());
+            setState(() {});
+          }),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text('间隔越大停顿越明显；预读越多越不容易卡顿，但会占用更多合成配额。',
+                style: TextStyle(fontSize: 11, color: Colors.black.withAlpha(120))),
+          ),
           SwitchListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
@@ -1941,6 +2806,8 @@ class _EngineEditorState extends State<EngineEditor> {
                   builder: (_) => VoicePickerDialog(
                     controller: widget.controller,
                     engineConfig: _draft,
+                    showEngineSwitch: false,
+                    showSpeed: false,
                     onPicked: (v) {
                       _voice.text = v;
                       _draft.voice = v;
@@ -1949,7 +2816,7 @@ class _EngineEditorState extends State<EngineEditor> {
                 );
                 setState(() {});
               },
-              child: const Text('从 46 个音色中选择'),
+              child: const Text('挑选发音人'),
             ),
             const Spacer(),
             const Text('码率', style: TextStyle(fontSize: 12.5)),
@@ -2466,4 +3333,4 @@ class _SectionTitle extends StatelessWidget {
     );
   }
 }
-
+//（注：内容由AI生成）

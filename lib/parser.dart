@@ -77,6 +77,9 @@ class ParsedBook {
   String ruleSign;
   String encoding;
 
+  /// 临时文本（剪贴板导入）：不写书架、不写断点、不落缓存
+  bool ephemeral;
+
   ParsedBook({
     required this.id,
     required this.title,
@@ -88,6 +91,7 @@ class ParsedBook {
     this.sentences = const <Sentence>[],
     this.ruleSign = '',
     this.encoding = 'utf-8',
+    this.ephemeral = false,
   });
 
   int get totalChars => fullText.length;
@@ -1060,7 +1064,8 @@ class BookParser {
           rule: rule,
           encoding: 'utf-8',
         ));
-    AppLogger.info('剪贴板导入完成：${book.totalChars} 字');
+    book.ephemeral = true;
+    AppLogger.info('临时阅读（剪贴板）：${book.totalChars} 字');
     return book;
   }
 
@@ -1078,3 +1083,4 @@ class BookParser {
     return book;
   }
 }
+//（注：内容由AI生成）
