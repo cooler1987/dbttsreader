@@ -63,22 +63,27 @@ jobs:
       - name: 构建 Release
         run: flutter build windows --release
 
-      - name: 打包绿色便携版
-        # zip 根目录直接是 exe + dll + data，不套第二层
+      - name: 整理绿色便携版目录
+        # 注意：GitHub Actions 的 artifact 本身就会被打成一个 zip。
+        # 所以这里绝对不能再 Compress-Archive，否则下载下来就是
+        # “同名 zip 里再套一个同名 zip”。这里只准备目录，交给 artifact 打包。
         run: |
           $rel = "build\windows\x64\runner\Release"
           if (-not (Test-Path $rel)) { throw "构建产物不存在：$rel" }
           Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path dist\TtsReader | Out-Null
           Copy-Item -Path "$rel\*" -Destination dist\TtsReader -Recurse -Force
-          New-Item -ItemType Directory -Force -Path dist\TtsReader\tts_data | Out-Null
-          Compress-Archive -Path dist\TtsReader\* -DestinationPath dist\TtsReader-win10-x64.zip -Force
+          $zip = Get-ChildItem dist\TtsReader -Filter *.zip -Recurse
+          if ($zip) { throw "产物目录中不应存在 zip：$($zip.FullName)" }
+          Get-ChildItem dist\TtsReader | Select-Object Name, Length | Format-Table -AutoSize
         shell: pwsh
 
       - name: 上传产物
+        # path 用 dist/TtsReader/** ，artifact 的根目录直接就是 exe 与 dll，
+        # 下载得到 TtsReader-win10-x64.zip，解压一次即用，不再套娃。
         uses: actions/upload-artifact@v4
         with:
           name: TtsReader-win10-x64
-          path: dist/TtsReader-win10-x64.zip
+          path: dist/TtsReader/**
           retention-days: 30
 #（注：内容由AI生成）
