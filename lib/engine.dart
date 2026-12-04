@@ -1,0 +1,913 @@
+// ============================================================================
+// engine.dart —— TTS 引擎层：微软官方（免 Key）/ Fish Audio / 自定义 REST
+// 含 HMAC-SHA256 鉴权（并发去重 + 401 刷新）、模板变量、cURL 导入、连通性测试
+// ============================================================================
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:http/http.dart' as http;
+
+import 'core.dart';
+
+// ────────────────────────────── 音色表 ──────────────────────────────
+
+class MsVoice {
+  final String shortName;
+  final String locale;
+  final String gender;
+  final String tag;
+
+  const MsVoice(this.shortName, this.locale, this.gender, this.tag);
+
+  String get title {
+    final g = gender == 'Female' ? '女' : '男';
+    return '$locale · $g · $tag';
+  }
+
+  String get label => '$shortName（$tag/$gender）';
+}
+
+/// 46 个内置音色：普通话 6 + 方言 2 + 粤语 3 + 台湾国语 3 + 多语种 32
+const List<MsVoice> defaultMsVoices46 = <MsVoice>[
+  // ── zh-CN 普通话（6）
+  MsVoice('zh-CN-XiaoxiaoNeural', 'zh-CN', 'Female', '普通话'),
+  MsVoice('zh-CN-XiaoyiNeural', 'zh-CN', 'Female', '普通话'),
+  MsVoice('zh-CN-YunjianNeural', 'zh-CN', 'Male', '普通话'),
+  MsVoice('zh-CN-YunxiNeural', 'zh-CN', 'Male', '普通话'),
+  MsVoice('zh-CN-YunxiaNeural', 'zh-CN', 'Male', '普通话'),
+  MsVoice('zh-CN-YunyangNeural', 'zh-CN', 'Male', '普通话'),
+  // ── 方言（2）
+  MsVoice('zh-CN-liaoning-XiaobeiNeural', 'zh-CN-liaoning', 'Female', '东北话'),
+  MsVoice('zh-CN-shaanxi-XiaoniNeural', 'zh-CN-shaanxi', 'Female', '陕西话'),
+  // ── zh-HK 粤语（3）
+  MsVoice('zh-HK-HiuGaaiNeural', 'zh-HK', 'Female', '粤语'),
+  MsVoice('zh-HK-HiuMaanNeural', 'zh-HK', 'Female', '粤语'),
+  MsVoice('zh-HK-WanLungNeural', 'zh-HK', 'Male', '粤语'),
+  // ── zh-TW 台湾国语（3）
+  MsVoice('zh-TW-HsiaoChenNeural', 'zh-TW', 'Female', '台湾国语'),
+  MsVoice('zh-TW-HsiaoYuNeural', 'zh-TW', 'Female', '台湾国语'),
+  MsVoice('zh-TW-YunJheNeural', 'zh-TW', 'Male', '台湾国语'),
+  // ── en-US（8）
+  MsVoice('en-US-AriaNeural', 'en-US', 'Female', '美式英语'),
+  MsVoice('en-US-JennyNeural', 'en-US', 'Female', '美式英语'),
+  MsVoice('en-US-MichelleNeural', 'en-US', 'Female', '美式英语'),
+  MsVoice('en-US-AnaNeural', 'en-US', 'Female', '美式英语'),
+  MsVoice('en-US-GuyNeural', 'en-US', 'Male', '美式英语'),
+  MsVoice('en-US-DavisNeural', 'en-US', 'Male', '美式英语'),
+  MsVoice('en-US-JasonNeural', 'en-US', 'Male', '美式英语'),
+  MsVoice('en-US-TonyNeural', 'en-US', 'Male', '美式英语'),
+  // ── en-GB（4）
+  MsVoice('en-GB-LibbyNeural', 'en-GB', 'Female', '英式英语'),
+  MsVoice('en-GB-MaisieNeural', 'en-GB', 'Female', '英式英语'),
+  MsVoice('en-GB-RyanNeural', 'en-GB', 'Male', '英式英语'),
+  MsVoice('en-GB-ThomasNeural', 'en-GB', 'Male', '英式英语'),
+  // ── ja-JP（4）
+  MsVoice('ja-JP-NanamiNeural', 'ja-JP', 'Female', '日语'),
+  MsVoice('ja-JP-MayuNeural', 'ja-JP', 'Female', '日语'),
+  MsVoice('ja-JP-KeitaNeural', 'ja-JP', 'Male', '日语'),
+  MsVoice('ja-JP-DaichiNeural', 'ja-JP', 'Male', '日语'),
+  // ── ko-KR（4）
+  MsVoice('ko-KR-SunHiNeural', 'ko-KR', 'Female', '韩语'),
+  MsVoice('ko-KR-JiMinNeural', 'ko-KR', 'Female', '韩语'),
+  MsVoice('ko-KR-SeoHyeonNeural', 'ko-KR', 'Female', '韩语'),
+  MsVoice('ko-KR-InJoonNeural', 'ko-KR', 'Male', '韩语'),
+  // ── fr / de / es / ru / it / pt（12）
+  MsVoice('fr-FR-DeniseNeural', 'fr-FR', 'Female', '法语'),
+  MsVoice('fr-FR-HenriNeural', 'fr-FR', 'Male', '法语'),
+  MsVoice('de-DE-KatjaNeural', 'de-DE', 'Female', '德语'),
+  MsVoice('de-DE-ConradNeural', 'de-DE', 'Male', '德语'),
+  MsVoice('es-ES-ElviraNeural', 'es-ES', 'Female', '西班牙语'),
+  MsVoice('es-ES-AlvaroNeural', 'es-ES', 'Male', '西班牙语'),
+  MsVoice('ru-RU-SvetlanaNeural', 'ru-RU', 'Female', '俄语'),
+  MsVoice('ru-RU-DmitryNeural', 'ru-RU', 'Male', '俄语'),
+  MsVoice('it-IT-ElsaNeural', 'it-IT', 'Female', '意大利语'),
+  MsVoice('it-IT-DiegoNeural', 'it-IT', 'Male', '意大利语'),
+  MsVoice('pt-BR-FranciscaNeural', 'pt-BR', 'Female', '葡萄牙语'),
+  MsVoice('pt-BR-AntonioNeural', 'pt-BR', 'Male', '葡萄牙语'),
+];
+
+// ────────────────────────────── 引擎抽象 ──────────────────────────────
+
+class EngineTestResult {
+  final String engineName;
+  final bool success;
+  final int latencyMs;
+  final String message;
+
+  EngineTestResult({
+    required this.engineName,
+    required this.success,
+    required this.latencyMs,
+    required this.message,
+  });
+}
+
+abstract class TtsEngine {
+  String get name;
+  String get defaultVoice;
+
+  Future<Uint8List> synthesize({
+    required String text,
+    required String voice,
+    required double speed,
+  });
+
+  Future<EngineTestResult> test();
+}
+
+// ────────────────────────────── 微软官方引擎（免 Key） ──────────────────────────────
+
+class MicrosoftEngine implements TtsEngine {
+  static const String authUrl = 'https://dev.microsofttranslator.com/apps/endpoint?api-version=1.0';
+  static const String clientConstant =
+      'oik6PdDdMnOXemTbwvMn9de/h9lFnfBaCWbGMMZqqoSaQaqUOqjVGm5NqsmjcBI1x+sS9ugjB55HEJWRiFXYFw==';
+
+  static String? _token;
+  static String? _region;
+  static int _expires = 0;
+  static Future<Map<String, String>>? _inFlightAuth;
+
+  final NetworkRoute route;
+  final int bitrate;
+
+  MicrosoftEngine({required this.route, this.bitrate = 64});
+
+  @override
+  String get name => '微软官方引擎';
+
+  @override
+  String get defaultVoice => 'zh-CN-XiaoxiaoNeural';
+
+  static void invalidateToken() {
+    _token = null;
+    _region = null;
+    _expires = 0;
+    _inFlightAuth = null;
+  }
+
+  static String _stamp(DateTime value) {
+    const days = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+    const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    String two(int v) => v < 10 ? '0$v' : '$v';
+    final d = value.toUtc();
+    return '${days[d.weekday % 7]}, ${two(d.day)} ${months[d.month - 1]} ${d.year} '
+        '${two(d.hour)}:${two(d.minute)}:${two(d.second)}gmt';
+  }
+
+  static String _signature(String stamp, String nonce) {
+    final url = Uri.encodeComponent(authUrl.split('://')[1]);
+    final data = ('MSTranslatorAndroidApp$url$stamp$nonce').toLowerCase();
+    final mac = Hmac(sha256, base64Decode(clientConstant)).convert(utf8.encode(data));
+    return 'MSTranslatorAndroidApp::${base64Encode(mac.bytes)}::$stamp::$nonce';
+  }
+
+  Future<Map<String, String>> _endpoint(http.Client client) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (_token != null && _region != null && _expires > now + 60000) {
+      return {'token': _token!, 'region': _region!};
+    }
+    if (_inFlightAuth != null) return _inFlightAuth!;
+
+    _inFlightAuth = () async {
+      try {
+        final stamp = _stamp(DateTime.now());
+        final nonce = DateTime.now().microsecondsSinceEpoch.toString().padLeft(32, '0');
+        final res = await client.post(
+          Uri.parse(authUrl),
+          headers: {
+            'X-MT-Signature': _signature(stamp, nonce),
+            'X-ClientVersion': '4.0.530a 5fe1dc6c',
+            'X-UserId': nonce.substring(0, 16),
+            'X-HomeGeographicRegion': 'zh-Hans-CN',
+            'X-ClientTraceId': nonce,
+            'Accept-Language': 'zh-Hans',
+            'User-Agent': 'okhttp/4.5.0',
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+        ).timeout(const Duration(seconds: 15));
+
+        if (res.statusCode != 200) {
+          AppLogger.error('微软鉴权异常 [HTTP ${res.statusCode}]', res.body);
+          throw Exception('微软认证失败：HTTP ${res.statusCode}');
+        }
+        final data = jsonDecode(utf8.decode(res.bodyBytes));
+        final token = asString(data['t']);
+        final region = asString(data['r'], 'eastasia');
+        var expires = DateTime.now().millisecondsSinceEpoch + 600000;
+        try {
+          final parts = token.split('.');
+          if (parts.length == 3) {
+            var payloadPart = parts[1].replaceAll('-', '+').replaceAll('_', '/');
+            while (payloadPart.length % 4 != 0) {
+              payloadPart += '=';
+            }
+            final payload = jsonDecode(utf8.decode(base64Decode(payloadPart)));
+            if (payload['exp'] is num) expires = (payload['exp'] as num).toInt() * 1000;
+          }
+        } catch (_) {}
+        _token = token;
+        _region = region;
+        _expires = expires;
+        AppLogger.info('微软 Token 换取成功 [区域: $region]');
+        return {'token': token, 'region': region};
+      } finally {
+        _inFlightAuth = null;
+      }
+    }();
+    return _inFlightAuth!;
+  }
+
+  String _buildSsml(String text, String voice, double speed) {
+    final rateValue = ((speed - 1) * 100).round();
+    final rate = rateValue >= 0 ? '+$rateValue%' : '$rateValue%';
+    final escaped = text
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&apos;');
+    final lang = voice.contains('-') ? voice.split('-').take(2).join('-') : 'zh-CN';
+    return '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+        'xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="$lang">'
+        '<voice name="$voice"><prosody rate="$rate" pitch="+0%" volume="+0%">$escaped</prosody>'
+        '</voice></speak>';
+  }
+
+  @override
+  Future<Uint8List> synthesize({
+    required String text,
+    required String voice,
+    required double speed,
+  }) async {
+    final client = await HttpClientFactory.create(route, timeout: const Duration(seconds: 20));
+    final stopwatch = Stopwatch()..start();
+    try {
+      final ssml = _buildSsml(text, voice, speed);
+      final format = bitrate >= 128
+          ? 'audio-16khz-128kbitrate-mono-mp3'
+          : 'audio-16khz-64kbitrate-mono-mp3';
+
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final endpoint = await _endpoint(client);
+        final url = Uri.parse(
+          'https://${endpoint['region']}.tts.speech.microsoft.com/cognitiveservices/v1',
+        );
+        final useBearer = attempt >= 2;
+        final res = await client
+            .post(
+              url,
+              headers: {
+                'Authorization': useBearer ? 'Bearer ${endpoint['token']}' : endpoint['token']!,
+                'X-Microsoft-OutputFormat': format,
+                'User-Agent': 'okhttp/4.5.0',
+                'Content-Type': 'application/ssml+xml',
+              },
+              body: Uint8List.fromList(utf8.encode(ssml)),
+            )
+            .timeout(const Duration(seconds: 60));
+
+        if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+          stopwatch.stop();
+          AppLogger.info(
+            '微软合成完成 [${voice.split('-').first}] ${stopwatch.elapsedMilliseconds}ms '
+            '${formatFileSize(res.bodyBytes.length)}${useBearer ? ' (Bearer)' : ''}',
+          );
+          return res.bodyBytes;
+        }
+
+        if ((res.statusCode == 401 || res.statusCode == 403) && attempt < 2) {
+          AppLogger.debug('微软 ${res.statusCode}，刷新 Token 后重试', 'attempt=$attempt');
+          invalidateToken();
+          continue;
+        }
+        if (res.statusCode == 429 && attempt < 2) {
+          await Future<void>.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+          continue;
+        }
+        AppLogger.error('微软合成失败 [HTTP ${res.statusCode}]', res.body);
+        throw Exception('微软合成失败：HTTP ${res.statusCode}');
+      }
+      throw Exception('微软认证连续失效');
+    } finally {
+      client.close();
+    }
+  }
+
+  @override
+  Future<EngineTestResult> test() async {
+    final watch = Stopwatch()..start();
+    try {
+      invalidateToken();
+      final client = await HttpClientFactory.create(route);
+      try {
+        final endpoint = await _endpoint(client);
+        watch.stop();
+        return EngineTestResult(
+          engineName: name,
+          success: true,
+          latencyMs: watch.elapsedMilliseconds,
+          message: '鉴权成功，区域 ${endpoint['region']}',
+        );
+      } finally {
+        client.close();
+      }
+    } catch (e) {
+      watch.stop();
+      return EngineTestResult(
+        engineName: name,
+        success: false,
+        latencyMs: watch.elapsedMilliseconds,
+        message: '$e',
+      );
+    }
+  }
+}
+
+// ────────────────────────────── Fish Audio ──────────────────────────────
+
+class FishEngine implements TtsEngine {
+  final EngineConfig config;
+
+  FishEngine(this.config);
+
+  @override
+  String get name => config.name;
+
+  @override
+  String get defaultVoice => 's3-pro-free';
+
+  @override
+  Future<Uint8List> synthesize({
+    required String text,
+    required String voice,
+    required double speed,
+  }) async {
+    if (config.fishKey.trim().isEmpty) {
+      throw Exception('Fish Audio 未配置 API Key');
+    }
+    final client = await HttpClientFactory.create(config.route, timeout: const Duration(seconds: 20));
+    final watch = Stopwatch()..start();
+    try {
+      final body = <String, dynamic>{
+        'text': text,
+        'reference_id': voice.isEmpty ? config.fishModel : voice,
+        'format': config.fishFormat,
+        'mp3_bitrate': config.bitrate,
+        'latency': config.fishLatency,
+        'prosody': {'speed': speed, 'volume': 0},
+      };
+      final res = await client
+          .post(
+            Uri.parse('https://api.fish.audio/v1/tts'),
+            headers: {
+              'Authorization': 'Bearer ${config.fishKey.trim()}',
+              'Content-Type': 'application/json',
+              'Accept': 'audio/mpeg',
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 60));
+
+      if (res.statusCode != 200 || res.bodyBytes.isEmpty) {
+        final msg = _safeBody(res);
+        AppLogger.error('Fish 合成失败 [HTTP ${res.statusCode}]', msg);
+        throw Exception('Fish 合成失败：HTTP ${res.statusCode} $msg');
+      }
+      watch.stop();
+      AppLogger.info('Fish 合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(res.bodyBytes.length)}');
+      return res.bodyBytes;
+    } finally {
+      client.close();
+    }
+  }
+
+  String _safeBody(http.Response res) {
+    try {
+      final s = utf8.decode(res.bodyBytes, allowMalformed: true);
+      return s.length > 200 ? '${s.substring(0, 200)}…' : s;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchModels() async {
+    if (config.fishKey.trim().isEmpty) return <Map<String, dynamic>>[];
+    final client = await HttpClientFactory.create(config.route);
+    try {
+      final res = await client.get(
+        Uri.parse('https://api.fish.audio/model?page_size=30&page_number=1'),
+        headers: {'Authorization': 'Bearer ${config.fishKey.trim()}'},
+      ).timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+      final data = jsonDecode(utf8.decode(res.bodyBytes));
+      final items = asList(data['items'] ?? data['data'] ?? data);
+      return items.map((e) {
+        final m = asMap(e);
+        return {
+          'id': asString(m['_id'] ?? m['id']),
+          'title': asString(m['title'] ?? m['name'], '未命名模型'),
+          'tags': asList(m['tags']).map((e) => asString(e)).join(' / '),
+        };
+      }).toList();
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<Map<String, dynamic>> modelInfo(String id) async {
+    final client = await HttpClientFactory.create(config.route);
+    try {
+      final res = await client.get(
+        Uri.parse('https://api.fish.audio/model/$id'),
+        headers: {'Authorization': 'Bearer ${config.fishKey.trim()}'},
+      ).timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+      return asMap(jsonDecode(utf8.decode(res.bodyBytes)));
+    } finally {
+      client.close();
+    }
+  }
+
+  @override
+  Future<EngineTestResult> test() async {
+    final watch = Stopwatch()..start();
+    try {
+      final models = await fetchModels();
+      watch.stop();
+      return EngineTestResult(
+        engineName: name,
+        success: true,
+        latencyMs: watch.elapsedMilliseconds,
+        message: '连接成功，模型 ${models.length} 个',
+      );
+    } catch (e) {
+      watch.stop();
+      return EngineTestResult(engineName: name, success: false, latencyMs: watch.elapsedMilliseconds, message: '$e');
+    }
+  }
+}
+
+// ────────────────────────────── 自定义 REST ──────────────────────────────
+
+class EngineTemplate {
+  final String name;
+  final String description;
+  final CustomRequest request;
+  const EngineTemplate(this.name, this.description, this.request);
+}
+
+class EngineTemplates {
+  static final List<EngineTemplate> all = <EngineTemplate>[
+    EngineTemplate(
+      'Fish 中转',
+      '本地中转服务，返回裸 MP3 流',
+      CustomRequest(
+        method: 'POST',
+        url: 'http://127.0.0.1:8080/v1/tts',
+        headers: [
+          HeaderPair(name: 'Content-Type', value: 'application/json'),
+          HeaderPair(name: 'Authorization', value: 'Bearer {{api_key}}'),
+        ],
+        bodyMode: BodyMode.json,
+        body: '{"text":"{{text}}","reference_id":"{{voice}}","format":"mp3",'
+            '"latency":"normal","prosody":{"speed":{{speed}}}}',
+        responseMode: ResponseMode.bytes,
+      ),
+    ),
+    EngineTemplate(
+      '小米 MiMo',
+      'JSON + Base64 音频字段（端点请按官方文档替换）',
+      CustomRequest(
+        method: 'POST',
+        url: 'http://127.0.0.1:9000/mimo/tts',
+        headers: [
+          HeaderPair(name: 'Content-Type', value: 'application/json'),
+          HeaderPair(name: 'Authorization', value: 'Bearer {{api_key}}'),
+        ],
+        bodyMode: BodyMode.json,
+        body: '{"text":"{{text}}","voice":"{{voice}}","speed":{{speed}},"format":"mp3"}',
+        responseMode: ResponseMode.base64Json,
+        fieldPath: 'data.audio',
+      ),
+    ),
+    EngineTemplate(
+      'OpenAI',
+      '官方 /v1/audio/speech，返回裸 MP3',
+      CustomRequest(
+        method: 'POST',
+        url: 'https://api.openai.com/v1/audio/speech',
+        headers: [
+          HeaderPair(name: 'Content-Type', value: 'application/json'),
+          HeaderPair(name: 'Authorization', value: 'Bearer {{api_key}}'),
+        ],
+        bodyMode: BodyMode.json,
+        body: '{"model":"gpt-4o-mini-tts","voice":"{{voice}}","input":"{{text}}",'
+            '"speed":{{speed}},"response_format":"mp3"}',
+        responseMode: ResponseMode.bytes,
+      ),
+    ),
+    EngineTemplate(
+      'Edge HTTP',
+      '本地 Edge-TTS 桥接，JSON 请求 + 裸流返回',
+      CustomRequest(
+        method: 'POST',
+        url: 'http://127.0.0.1:8080/edge/tts',
+        headers: [HeaderPair(name: 'Content-Type', value: 'application/json')],
+        bodyMode: BodyMode.json,
+        body: '{"text":"{{text}}","voice":"{{voice}}","rate":"{{rate_value}}"}',
+        responseMode: ResponseMode.bytes,
+      ),
+    ),
+  ];
+}
+
+class TemplateRenderer {
+  static String render(String template, Map<String, String> vars) {
+    var out = template;
+    for (final entry in vars.entries) {
+      out = out.replaceAll('{{${entry.key}}}', entry.value);
+    }
+    return out;
+  }
+
+  /// 供 JSON 字符串内部使用的转义
+  static String jsonInner(String text) => text
+      .replaceAll('\\', '\\\\')
+      .replaceAll('"', '\\"')
+      .replaceAll('\n', '\\n')
+      .replaceAll('\r', '\\r')
+      .replaceAll('\t', '\\t');
+
+  static Map<String, String> vars({
+    required String text,
+    required String voice,
+    required double speed,
+    String apiKey = '',
+    String format = 'mp3',
+    int bitrate = 64,
+  }) {
+    final rate = ((speed - 1) * 100).round();
+    return {
+      'text': jsonInner(text),
+      'text_json': jsonEncode(text),
+      'text_url': Uri.encodeComponent(text),
+      'voice': jsonInner(voice),
+      'speed': speed.toStringAsFixed(2),
+      'rate_percent': '$rate',
+      'rate_value': rate >= 0 ? '+$rate%' : '$rate%',
+      'api_key': jsonInner(apiKey),
+      'format': format,
+      'bitrate': '$bitrate',
+    };
+  }
+}
+
+class CustomEngine implements TtsEngine {
+  final EngineConfig config;
+
+  CustomEngine(this.config);
+
+  @override
+  String get name => config.name;
+
+  @override
+  String get defaultVoice => 'default';
+
+  @override
+  Future<Uint8List> synthesize({
+    required String text,
+    required String voice,
+    required double speed,
+  }) async {
+    final req = config.custom;
+    if (req.url.trim().isEmpty) throw Exception('自定义引擎未配置 URL');
+
+    final vars = TemplateRenderer.vars(
+      text: text,
+      voice: voice,
+      speed: speed,
+      apiKey: config.fishKey,
+      format: config.fishFormat,
+      bitrate: config.bitrate,
+    );
+    final client = await HttpClientFactory.create(config.route,
+        timeout: Duration(seconds: math.min(req.timeoutSec, 20)));
+    final watch = Stopwatch()..start();
+    try {
+      final url = TemplateRenderer.render(req.url.trim(), vars);
+      final headers = <String, String>{};
+      for (final h in req.headers) {
+        final k = TemplateRenderer.render(h.name, vars).trim();
+        if (k.isEmpty) continue;
+        headers[k] = TemplateRenderer.render(h.value, vars);
+      }
+      final body = TemplateRenderer.render(req.body, vars);
+      final uri = Uri.parse(url);
+      final method = req.method.toUpperCase();
+      final timeout = Duration(seconds: req.timeoutSec.clamp(5, 300));
+
+      http.Response res;
+      switch (method) {
+        case 'GET':
+          res = await client.get(uri, headers: headers).timeout(timeout);
+          break;
+        case 'PUT':
+          res = await client.put(uri, headers: headers, body: body).timeout(timeout);
+          break;
+        default:
+          res = await client.post(uri, headers: headers, body: body).timeout(timeout);
+      }
+
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        final msg = utf8.decode(res.bodyBytes, allowMalformed: true);
+        AppLogger.error('自定义引擎失败 [HTTP ${res.statusCode}]', msg.length > 300 ? msg.substring(0, 300) : msg);
+        throw Exception('HTTP ${res.statusCode} ${msg.length > 120 ? msg.substring(0, 120) : msg}');
+      }
+
+      Uint8List audio;
+      switch (req.responseMode) {
+        case ResponseMode.bytes:
+          audio = res.bodyBytes;
+          break;
+        case ResponseMode.base64Json:
+          final json = jsonDecode(utf8.decode(res.bodyBytes));
+          final field = _dig(json, req.fieldPath);
+          audio = _decodeBase64Field(field);
+          break;
+        case ResponseMode.urlJson:
+          final json = jsonDecode(utf8.decode(res.bodyBytes));
+          final field = asString(_dig(json, req.fieldPath));
+          if (field.isEmpty) throw Exception('响应中找不到音频 URL（字段 ${req.fieldPath}）');
+          final audioRes = await client.get(Uri.parse(field), headers: headers).timeout(timeout);
+          if (audioRes.statusCode != 200) throw Exception('音频下载失败 HTTP ${audioRes.statusCode}');
+          audio = audioRes.bodyBytes;
+          break;
+      }
+      if (audio.isEmpty) throw Exception('响应音频为空');
+      watch.stop();
+      AppLogger.info('自定义引擎合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(audio.length)}');
+      return audio;
+    } finally {
+      client.close();
+    }
+  }
+
+  dynamic _dig(dynamic json, String path) {
+    if (path.trim().isEmpty) return json;
+    dynamic cur = json;
+    for (final rawToken in path.split('.')) {
+      var token = rawToken.trim();
+      if (token.isEmpty) continue;
+      final idxMatch = RegExp(r'^([^\[]+)?\[(\d+)\]$').firstMatch(token);
+      if (idxMatch != null) {
+        final key = idxMatch.group(1);
+        final idx = int.tryParse(idxMatch.group(2) ?? '') ?? 0;
+        if (key != null && key.isNotEmpty) {
+          if (cur is Map) cur = cur[key];
+        }
+        if (cur is List && idx < cur.length) {
+          cur = cur[idx];
+        } else {
+          return null;
+        }
+        continue;
+      }
+      if (cur is Map) {
+        cur = cur[token];
+      } else if (cur is List) {
+        final i = int.tryParse(token);
+        if (i == null || i >= cur.length) return null;
+        cur = cur[i];
+      } else {
+        return null;
+      }
+    }
+    return cur;
+  }
+
+  Uint8List _decodeBase64Field(dynamic field) {
+    var s = asString(field).trim();
+    if (s.isEmpty) throw Exception('响应中找不到 base64 音频字段');
+    final comma = s.indexOf('base64,');
+    if (s.startsWith('data:') && comma > 0) s = s.substring(comma + 7);
+    s = s.replaceAll(RegExp(r'\s+'), '');
+    while (s.length % 4 != 0) {
+      s += '=';
+    }
+    return base64Decode(s);
+  }
+
+  @override
+  Future<EngineTestResult> test() async {
+    final watch = Stopwatch()..start();
+    try {
+      final bytes = await synthesize(text: '连通性测试', voice: config.voice, speed: 1.0);
+      watch.stop();
+      return EngineTestResult(
+        engineName: name,
+        success: bytes.isNotEmpty,
+        latencyMs: watch.elapsedMilliseconds,
+        message: '成功，返回 ${formatFileSize(bytes.length)}',
+      );
+    } catch (e) {
+      watch.stop();
+      return EngineTestResult(engineName: name, success: false, latencyMs: watch.elapsedMilliseconds, message: '$e');
+    }
+  }
+}
+
+// ────────────────────────────── cURL 导入 ──────────────────────────────
+
+class CurlParser {
+  static CustomRequest? parse(String input) {
+    final text = input.trim();
+    if (!text.toLowerCase().startsWith('curl')) return null;
+    final tokens = _tokenize(text);
+    String method = '';
+    String url = '';
+    final headers = <HeaderPair>[];
+    var body = '';
+    var hasBody = false;
+
+    for (var i = 0; i < tokens.length; i++) {
+      final t = tokens[i];
+      if (i == 0) continue;
+      switch (t) {
+        case '-X':
+        case '--request':
+          if (i + 1 < tokens.length) method = tokens[++i].toUpperCase();
+          break;
+        case '-H':
+        case '--header':
+          if (i + 1 < tokens.length) {
+            final raw = tokens[++i];
+            final idx = raw.indexOf(':');
+            if (idx > 0) {
+              headers.add(HeaderPair(name: raw.substring(0, idx).trim(), value: raw.substring(idx + 1).trim()));
+            }
+          }
+          break;
+        case '-d':
+        case '--data':
+        case '--data-raw':
+        case '--data-binary':
+        case '--data-ascii':
+          if (i + 1 < tokens.length) {
+            body = tokens[++i];
+            hasBody = true;
+          }
+          break;
+        case '--url':
+          if (i + 1 < tokens.length) url = tokens[++i];
+          break;
+        case '-A':
+        case '--user-agent':
+          if (i + 1 < tokens.length) headers.add(HeaderPair(name: 'User-Agent', value: tokens[++i]));
+          break;
+        case '-b':
+        case '--cookie':
+          if (i + 1 < tokens.length) headers.add(HeaderPair(name: 'Cookie', value: tokens[++i]));
+          break;
+        case '-u':
+          if (i + 1 < tokens.length) {
+            final auth = base64Encode(utf8.encode(tokens[++i]));
+            headers.add(HeaderPair(name: 'Authorization', value: 'Basic $auth'));
+          }
+          break;
+        case '-e':
+        case '--referer':
+        case '-o':
+        case '--output':
+        case '-m':
+        case '--max-time':
+        case '--connect-timeout':
+        case '-x':
+        case '--proxy':
+        case '-F':
+        case '--form':
+          i++; // 跳过参数值
+          break;
+        default:
+          if (t.startsWith('-')) break;
+          if (url.isEmpty) url = t;
+          break;
+      }
+    }
+
+    if (url.isEmpty) return null;
+    if (method.isEmpty) method = hasBody ? 'POST' : 'GET';
+
+    var bodyMode = BodyMode.none;
+    if (hasBody) {
+      final ct = headers.firstWhere(
+        (h) => h.name.toLowerCase() == 'content-type',
+        orElse: () => HeaderPair(),
+      ).value.toLowerCase();
+      final looksJson = body.trimLeft().startsWith('{') || body.trimLeft().startsWith('[');
+      bodyMode = (ct.contains('json') || (ct.isEmpty && looksJson)) ? BodyMode.json : BodyMode.text;
+    }
+
+    // 若响应不像二进制，尝试按 JSON Base64 处理
+    var responseMode = ResponseMode.bytes;
+    var fieldPath = 'data';
+    if (body.toLowerCase().contains('base64')) {
+      responseMode = ResponseMode.base64Json;
+    }
+
+    return CustomRequest(
+      method: method,
+      url: url,
+      headers: headers,
+      bodyMode: bodyMode,
+      body: body,
+      responseMode: responseMode,
+      fieldPath: fieldPath,
+      timeoutSec: 60,
+    );
+  }
+
+  static List<String> _tokenize(String input) {
+    final out = <String>[];
+    final buf = StringBuffer();
+    var quote = '';
+    var hasToken = false;
+
+    void flush() {
+      if (hasToken) {
+        out.add(buf.toString());
+        buf.clear();
+        hasToken = false;
+      }
+    }
+
+    for (var i = 0; i < input.length; i++) {
+      final c = input[i];
+      if (quote.isNotEmpty) {
+        if (c == quote) {
+          quote = '';
+        } else if (c == '\\' && quote == '"' && i + 1 < input.length) {
+          buf.write(input[++i]);
+        } else {
+          buf.write(c);
+        }
+        continue;
+      }
+      if (c == '"' || c == "'") {
+        quote = c;
+        hasToken = true;
+        continue;
+      }
+      if (c == '\\' && i + 1 < input.length && (input[i + 1] == '\n' || input[i + 1] == '\r')) {
+        i++;
+        continue;
+      }
+      if (c == '\n' || c == '\r' || c == ' ') {
+        flush();
+        continue;
+      }
+      buf.write(c);
+      hasToken = true;
+    }
+    flush();
+    return out;
+  }
+}
+
+// ────────────────────────────── 工厂 / 连通性 ──────────────────────────────
+
+class EngineFactory {
+  static TtsEngine create(EngineConfig config) {
+    switch (config.kind) {
+      case EngineKind.microsoft:
+        return MicrosoftEngine(route: config.route, bitrate: config.bitrate);
+      case EngineKind.fish:
+        return FishEngine(config);
+      case EngineKind.custom:
+        return CustomEngine(config);
+    }
+  }
+}
+
+class ConnectivityTester {
+  static Future<List<EngineTestResult>> testAll(List<EngineConfig> configs) async {
+    final enabled = configs.where((e) => e.enabled).toList();
+    if (enabled.isEmpty) {
+      return [
+        EngineTestResult(engineName: '—', success: false, latencyMs: 0, message: '没有启用中的引擎')
+      ];
+    }
+    final results = await Future.wait(enabled.map((cfg) async {
+      try {
+        return await EngineFactory.create(cfg).test();
+      } catch (e) {
+        return EngineTestResult(engineName: cfg.name, success: false, latencyMs: 0, message: '$e');
+      }
+    }));
+    AppLogger.info('连通性测试：${results.map((r) => '${r.engineName}=${r.success}').join(', ')}');
+    return results;
+  }
+}
