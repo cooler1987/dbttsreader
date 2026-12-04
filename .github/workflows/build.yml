@@ -7,12 +7,26 @@ on:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    # 关键：windows-latest 已切到带 Visual Studio 2026(v18) 的镜像，
+    # 而 Flutter 3.24/3.29/3.35 只会映射 VS16/VS17，遇到 v18 会回落成
+    # "Visual Studio 16 2019" 生成器，CMake 找不到实例直接失败。
+    # 固定 windows-2022（自带 VS2022 17.x）即可稳定出包。
+    runs-on: windows-2022
     timeout-minutes: 60
 
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+
+      - name: 打印 Visual Studio 信息
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            & $vswhere -all -products * -format json
+          } else {
+            Write-Host "vswhere 不存在"
+          }
+        shell: pwsh
 
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
@@ -67,3 +81,4 @@ jobs:
           name: TtsReader-win10-x64
           path: dist/TtsReader-win10-x64.zip
           retention-days: 30
+#（注：内容由AI生成）
