@@ -357,33 +357,49 @@ class FishEngine implements TtsEngine {
       }
       final body = <String, dynamic>{
         'text': text,
-        // model 是模型版本（s3-pro-free 等），发音人只能放在 reference_id
-        'model': config.fishModel,
+        // 发音人只能放在 reference_id；模型版本走请求头 model（Fish 官方要求）
         'reference_id': voice.trim(),
         'format': config.fishFormat,
         'mp3_bitrate': config.bitrate,
         'latency': config.fishLatency,
         'prosody': {'speed': speed, 'volume': 0},
       };
-      final res = await client
-          .post(
-            Uri.parse('https://api.fish.audio/v1/tts'),
-            headers: {
-              'Authorization': 'Bearer ${config.fishKey.trim()}',
-              'Content-Type': 'application/json',
-              'Accept': 'audio/mpeg',
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 60));
+
+      Future<http.Response> send(String model) {
+        return client
+            .post(
+              Uri.parse('https://api.fish.audio/v1/tts'),
+              headers: {
+                'Authorization': 'Bearer ${config.fishKey.trim()}',
+                'Content-Type': 'application/json',
+                'Accept': 'audio/mpeg',
+                'model': model,
+              },
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 60));
+      }
+
+      var model = config.fishModel.trim().isEmpty ? defaultFishModel : config.fishModel.trim();
+      var res = await send(model);
+
+      // 402：当前模型额度不足。Fish 官方提示可改用免费模型，自动重试一次
+      if (res.statusCode == 402 && model != defaultFishModel) {
+        AppLogger.info('Fish 模型 $model 额度不足，自动改用免费模型 $defaultFishModel 重试');
+        model = defaultFishModel;
+        res = await send(model);
+      }
 
       if (res.statusCode != 200 || res.bodyBytes.isEmpty) {
         final msg = _safeBody(res);
         AppLogger.error('Fish 合成失败 [HTTP ${res.statusCode}]', msg);
+        if (res.statusCode == 402) {
+          throw Exception('Fish 额度不足：当前账号对模型 $model 没有可用额度。可在设置里把模型改成 $defaultFishModel（免费），或到 fish.audio 充值后再用收费模型。服务器原文：$msg');
+        }
         throw Exception('Fish 合成失败：HTTP ${res.statusCode} $msg');
       }
       watch.stop();
-      AppLogger.info('Fish 合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(res.bodyBytes.length)}');
+      AppLogger.info('Fish 合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(res.bodyBytes.length)}（model=$model）');
       return res.bodyBytes;
     } finally {
       client.close();
@@ -441,13 +457,13 @@ class FishEngine implements TtsEngine {
   Future<EngineTestResult> test() async {
     final watch = Stopwatch()..start();
     try {
-      final models = await fetchModels();
+      final data = await synthesize(text: '连通性测试', voice: defaultFishVoiceId, speed: 1.0);
       watch.stop();
       return EngineTestResult(
         engineName: name,
         success: true,
         latencyMs: watch.elapsedMilliseconds,
-        message: '连接成功，模型 ${models.length} 个',
+        message: '合成成功，返回 ${formatFileSize(data.length)}',
       );
     } catch (e) {
       watch.stop();
@@ -899,10 +915,15 @@ class EngineFactory {
 
 class ConnectivityTester {
   static Future<List<EngineTestResult>> testAll(List<EngineConfig> configs) async {
-    final enabled = configs.where((e) => e.enabled).toList();
+    final enabled = configs.where((e) {
+      if (e.enabled) return true;
+      if (e.kind == EngineKind.fish && e.fishKey.trim().isNotEmpty) return true;
+      if (e.kind == EngineKind.custom && e.custom.url.trim().isNotEmpty) return true;
+      return false;
+    }).toList();
     if (enabled.isEmpty) {
       return [
-        EngineTestResult(engineName: '—', success: false, latencyMs: 0, message: '没有启用中的引擎')
+        EngineTestResult(engineName: '—', success: false, latencyMs: 0, message: '没有可测试的引擎')
       ];
     }
     final results = await Future.wait(enabled.map((cfg) async {
@@ -916,4 +937,3 @@ class ConnectivityTester {
     return results;
   }
 }
-//（注：内容由AI生成）

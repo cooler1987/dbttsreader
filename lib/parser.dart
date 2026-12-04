@@ -355,7 +355,19 @@ _ChapterHit? _detectHeading(String line, {bool markdown = false}) {
     }
   }
   for (final re in _chapterPatterns) {
-    if (re.hasMatch(t)) return _ChapterHit(t, 1);
+    if (re.hasMatch(t)) {
+      var level = 1;
+      if (RegExp(r'[章节回卷篇部集幕]').hasMatch(t)) {
+        if (RegExp(r'第[0-9零一二三四五六七八九十百千万两〇]{1,10}[卷部集]').hasMatch(t)) {
+          level = 1;
+        } else if (RegExp(r'第[0-9零一二三四五六七八九十百千万两〇]{1,10}[章节回篇]').hasMatch(t)) {
+          level = 2;
+        } else if (RegExp(r'第[0-9零一二三四五六七八九十百千万两〇]{1,10}[节幕]').hasMatch(t)) {
+          level = 3;
+        }
+      }
+      return _ChapterHit(t, level);
+    }
   }
   return null;
 }
@@ -427,6 +439,18 @@ ParsedBook _parsePlainText({
       start: starts[c.start],
       level: c.level,
     ));
+  }
+  if (chapterList.isEmpty && paras.length > 30) {
+    // 没有可识别标题时，按段落切出伪章节，保证大纲可用
+    final chunk = (paras.length / 120).ceil().clamp(20, 400);
+    for (var p = 0; p < paras.length; p += chunk) {
+      final head = paras[p].length > 18 ? '${paras[p].substring(0, 18)}…' : paras[p];
+      chapterList.add(ChapterRef(
+        title: '第 ${chapterList.length + 1} 节 · $head',
+        start: starts[p],
+        level: 1,
+      ));
+    }
   }
   if (chapterList.isEmpty) {
     chapterList.add(ChapterRef(title: title, start: 0, level: 1));
@@ -1083,4 +1107,3 @@ class BookParser {
     return book;
   }
 }
-//（注：内容由AI生成）

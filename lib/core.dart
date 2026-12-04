@@ -79,6 +79,8 @@ class LogLine {
 
 class AppLogger {
   static LogLevel level = LogLevel.all;
+  /// 每次写日志自增，界面用 ValueListenableBuilder 实时刷新
+  static final ValueNotifier<int> revision = ValueNotifier<int>(0);
   static final List<LogLine> _ring = <LogLine>[];
   static final List<String> _pending = <String>[];
   static IOSink? _sink;
@@ -139,6 +141,7 @@ class AppLogger {
     final msg = detail == null || detail.isEmpty ? message : '$message | $detail';
     final line = LogLine(DateTime.now(), lv, msg);
     _ring.add(line);
+    revision.value = revision.value + 1;
     if (_ring.length > 2000) _ring.removeRange(0, _ring.length - 2000);
     final lvIndex = (lv == 'E' ? 0 : (lv == 'I' ? 1 : 2));
     final filterIndex = (level == LogLevel.error ? 0 : (level == LogLevel.info ? 1 : 2));
@@ -188,7 +191,27 @@ class AppLogger {
     }
   }
 
-  static void clear() => _ring.clear();
+  static void clear() {
+    _ring.clear();
+    revision.value = revision.value + 1;
+  }
+
+  static void refresh() => revision.value = revision.value + 1;
+
+  /// 清空内存与当天日志文件，并保留“已清空”提示
+  static Future<void> clearAll() async {
+    _ring.clear();
+    try {
+      await _sink?.flush();
+      final f = _file;
+      if (f != null && f.existsSync()) {
+        await _sink?.close();
+        await f.writeAsString('', flush: true);
+        _sink = f.openWrite(mode: FileMode.append);
+      }
+    } catch (_) {}
+    info('日志已清空');
+  }
 
   static Future<String> dumpFile() async {
     try {
@@ -484,6 +507,7 @@ const String defaultFishVoiceId = 'a688f2129bea41d1ae6042462892ecf8';
 
 /// 旧版误把模型版本当成发音人存进 voice 字段，需要迁移
 const String legacyFishModelVoice = 's3-pro-free';
+const String defaultFishModel = 's2.1-pro-free';
 
 /// 用户自建发音人（可改名、删除）
 class VoiceEntry {
@@ -622,7 +646,7 @@ class EngineConfig {
     this.voice = 'zh-CN-XiaoxiaoNeural',
     this.bitrate = 64,
     this.fishKey = '',
-    this.fishModel = 's3-pro-free',
+    this.fishModel = defaultFishModel,
     this.fishFormat = 'mp3',
     this.fishLatency = 'normal',
     CustomRequest? custom,
@@ -642,8 +666,9 @@ class EngineConfig {
         id: 'fish',
         name: 'Fish Audio',
         kind: EngineKind.fish,
-        enabled: false,
+        enabled: true,
         voice: defaultFishVoiceId,
+        fishModel: defaultFishModel,
       );
 
   static EngineConfig customEngine() => EngineConfig(
@@ -661,6 +686,8 @@ class EngineConfig {
     final kind = kindStr == 'fish'
         ? EngineKind.fish
         : (kindStr == 'custom' ? EngineKind.custom : EngineKind.microsoft);
+    var fishModel = asString(m['fishModel'], defaultFishModel);
+    if (fishModel == legacyFishModelVoice || fishModel.trim().isEmpty) fishModel = defaultFishModel;
     var voice = asString(
       m['voice'],
       kind == EngineKind.fish ? defaultFishVoiceId : 'zh-CN-XiaoxiaoNeural',
@@ -678,7 +705,7 @@ class EngineConfig {
       voice: voice,
       bitrate: asInt(m['bitrate'], 64),
       fishKey: asString(m['fishKey']),
-      fishModel: asString(m['fishModel'], 's3-pro-free'),
+      fishModel: fishModel,
       fishFormat: asString(m['fishFormat'], 'mp3'),
       fishLatency: asString(m['fishLatency'], 'normal'),
       custom: CustomRequest.fromJson(m['custom']),
@@ -1048,4 +1075,3 @@ class BackupService {
     return cfg;
   }
 }
-//（注：内容由AI生成）

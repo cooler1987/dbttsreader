@@ -10,7 +10,6 @@ import 'dart:math' as math;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
@@ -45,7 +44,8 @@ class _HomePageState extends State<HomePage> {
   Map<int, List<List<int>>> _hitRanges = <int, List<List<int>>>{};
   Timer? _searchDebounce;
 
-  bool _showOutline = true;
+  int _sideTab = 0; // 0=书架 1=大纲 2=书签
+  final GlobalKey _readerKey = GlobalKey();
   final Set<int> _collapsed = <int>{};
   final GlobalKey _outlineCurrentKey = GlobalKey();
   int _lastChapter = -1;
@@ -160,8 +160,9 @@ class _HomePageState extends State<HomePage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final ctx = _paraKeys[para]?.currentContext;
-      if (ctx == null) {
-        if (attempt >= 1) return;
+      final vp = _readerKey.currentContext?.findRenderObject();
+      if (ctx == null || vp is! RenderBox || !_scroll.hasClients) {
+        if (attempt >= 3) return;
         if (_scroll.hasClients) {
           final max = _scroll.position.maxScrollExtent;
           if (max > 0) {
@@ -173,39 +174,54 @@ class _HomePageState extends State<HomePage> {
         return;
       }
       final ro = ctx.findRenderObject();
-      if (ro is! RenderBox || !_scroll.hasClients) return;
-      final viewport = RenderAbstractViewport.of(ro);
-      final base = viewport.getOffsetToReveal(ro, 0.0).offset;
+      if (ro is! RenderBox) return;
+
       double lineTop = 0;
-      final gi = _byPara[para];
-      if (gi != null && gi.isNotEmpty) {
+      final idxs = _byPara[para];
+      if (idxs != null && idxs.isNotEmpty) {
         final sent = book.sentences[hit.sentence];
         final a = (hit.start - sent.start).clamp(0, sent.text.length);
         final z = (hit.end - sent.start).clamp(0, sent.text.length);
         var before = 0;
-        for (final x in gi) {
+        for (final x in idxs) {
           if (x == hit.sentence) break;
           before += book.sentences[x].text.length;
         }
         final tp = TextPainter(
           text: TextSpan(
             style: TextStyle(fontSize: c.config.fontSize, height: c.config.lineHeight, letterSpacing: 0.2),
-            children: [
-              for (final x in gi) TextSpan(text: book.sentences[x].text),
-            ],
+            children: [for (final x in idxs) TextSpan(text: book.sentences[x].text)],
           ),
           textDirection: TextDirection.ltr,
         )..layout(maxWidth: ro.size.width);
-        final boxes = tp.getBoxesForSelection(
-          TextSelection(baseOffset: before + a, extentOffset: before + z),
-        );
+        final boxes = tp.getBoxesForSelection(TextSelection(baseOffset: before + a, extentOffset: before + z));
         if (boxes.isNotEmpty) lineTop = boxes.first.top;
         tp.dispose();
       }
+
+      final dy = ro.localToGlobal(Offset.zero, ancestor: vp).dy;
       final vh = _scroll.position.viewportDimension;
-      final target = (base + lineTop - vh * 0.42).clamp(0.0, _scroll.position.maxScrollExtent);
-      _scroll.animateTo(target, duration: const Duration(milliseconds: 300), curve: Curves.easeOutCubic);
+      final target = (_scroll.offset + dy + lineTop - vh * 0.44)
+          .clamp(0.0, _scroll.position.maxScrollExtent);
+      _scroll.animateTo(target, duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic);
     });
+  }
+
+  void _focusNearestHit() {
+    final hits = c.searchHits;
+    if (hits.isEmpty) return;
+    final off = c.player.charOffset;
+    var idx = 0;
+    for (var i = 0; i < hits.length; i++) {
+      if (hits[i].start >= off) {
+        idx = i;
+        break;
+      }
+    }
+    c.gotoHit(idx);
+    final hit = c.currentHit;
+    if (hit != null) _scrollToHit(hit);
+    setState(() {});
   }
 
   int? _sentenceAt(Offset local, double width, TextStyle style, List<TextSpan> spans, List<MapEntry<int, String>> entries) {
@@ -255,6 +271,7 @@ class _HomePageState extends State<HomePage> {
         PopupMenuItem(value: 'copyChapter', child: _MenuRow(icon: Icons.library_books_outlined, label: '复制本章')),
         PopupMenuItem(value: 'copyAll', child: _MenuRow(icon: Icons.copy_all_outlined, label: '复制全文')),
         PopupMenuDivider(),
+        PopupMenuItem(value: 'clipboard', child: _MenuRow(icon: Icons.content_paste_go, label: '读取剪贴板（临时阅读）')),
         PopupMenuItem(value: 'bookmark', child: _MenuRow(icon: Icons.bookmark_add_outlined, label: '在此添加书签')),
         PopupMenuItem(value: 'fontUp', child: _MenuRow(icon: Icons.text_increase, label: '字号 +1')),
         PopupMenuItem(value: 'fontDown', child: _MenuRow(icon: Icons.text_decrease, label: '字号 -1')),
@@ -287,6 +304,9 @@ class _HomePageState extends State<HomePage> {
         break;
       case 'copyAll':
         _copyPlain(book.fullText, '全文');
+        break;
+      case 'clipboard':
+        await _importClipboard();
         break;
       case 'bookmark':
         c.player.jumpTo(gi, autoplay: false);
@@ -384,43 +404,38 @@ class _HomePageState extends State<HomePage> {
 
     walk(_outlineNodes(book), 0);
 
-    return Container(
-      decoration: BoxDecoration(
-        color: Color(blendColor(c.config.bgColor, 0xFFFFFF, 0.55)),
-        border: Border(left: BorderSide(color: Colors.black.withAlpha(16))),
-      ),
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 6, 6),
-            child: Row(
-              children: [
-                Text('大纲', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Color(textColor))),
-                const SizedBox(width: 6),
-                Text('${book.chapters.length}',
-                    style: TextStyle(fontSize: 11, color: Color(textColor).withAlpha(130))),
-                const Spacer(),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 16,
-                  tooltip: '收起',
-                  icon: Icon(Icons.chevron_left, color: Color(textColor).withAlpha(160)),
-                  onPressed: () => setState(() => _showOutline = false),
-                ),
-              ],
-            ),
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
+          child: Row(
+            children: [
+              Text('${book.chapters.length} 章', style: TextStyle(fontSize: 12, color: Color(textColor).withAlpha(150))),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: () {
+                  final ch = c.player.chapterIndex;
+                  if (ch >= 0 && ch < book.chapters.length) {
+                    c.player.jumpTo(book.sentenceIndexAt(book.chapters[ch].start), autoplay: false);
+                  }
+                  setState(() {});
+                },
+                icon: const Icon(Icons.my_location, size: 14),
+                label: const Text('定位当前', style: TextStyle(fontSize: 11)),
+              ),
+            ],
           ),
-          const Divider(height: 1),
-          Expanded(
-            child: rows.isEmpty
-                ? Center(
-                    child: Text('本书没有章节结构',
-                        style: TextStyle(fontSize: 12, color: Color(textColor).withAlpha(140))),
-                  )
-                : ListView(padding: const EdgeInsets.fromLTRB(0, 6, 0, 40), children: rows),
-          ),
-        ],
-      ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: rows.isEmpty
+              ? Center(
+                  child: Text('本书没有章节结构',
+                      style: TextStyle(fontSize: 12, color: Color(textColor).withAlpha(140))),
+                )
+              : ListView(padding: const EdgeInsets.fromLTRB(0, 6, 0, 40), children: rows),
+        ),
+      ],
     );
   }
 
@@ -558,10 +573,8 @@ class _HomePageState extends State<HomePage> {
                 Expanded(
                   child: Row(
                     children: [
-                      if (_showShelf) SizedBox(width: 268, child: _buildShelf()),
-                      Expanded(child: _buildReader()),
-                      if (_showOutline && c.book != null && c.book!.chapters.length > 1)
-                        SizedBox(width: 236, child: _buildOutline()),
+                      if (_showShelf) SizedBox(width: 300, child: _buildSidePanel()),
+                      Expanded(child: Container(key: _readerKey, child: _buildReader())),
                     ],
                   ),
                 ),
@@ -649,7 +662,10 @@ class _HomePageState extends State<HomePage> {
                 ),
                 if (book != null)
                   GestureDetector(
-                    onTap: _showChapterPicker,
+                    onTap: () => setState(() {
+                      _showShelf = true;
+                      _sideTab = 1;
+                    }),
                     child: Text(
                       chapter.isEmpty ? '—' : chapter,
                       maxLines: 1,
@@ -662,13 +678,17 @@ class _HomePageState extends State<HomePage> {
           ),
           if (book != null)
             IconButton(
-              tooltip: _showOutline ? '收起大纲' : '展开大纲',
-              icon: Icon(
-                _showOutline ? Icons.account_tree : Icons.account_tree_outlined,
-                size: 19,
-                color: _showOutline ? const Color(0xFF2E6B5E) : Color(textColor),
-              ),
-              onPressed: () => setState(() => _showOutline = !_showOutline),
+              tooltip: '左侧大纲',
+              icon: Icon(Icons.account_tree_outlined, size: 19,
+                  color: (_showShelf && _sideTab == 1) ? const Color(0xFF2E6B5E) : Color(textColor)),
+              onPressed: () => setState(() {
+                if (_showShelf && _sideTab == 1) {
+                  _showShelf = false;
+                } else {
+                  _showShelf = true;
+                  _sideTab = 1;
+                }
+              }),
             ),
           SizedBox(
             width: 214,
@@ -711,10 +731,7 @@ class _HomePageState extends State<HomePage> {
                 _searchDebounce = Timer(const Duration(milliseconds: 220), () {
                   if (mounted) {
                     c.search(v);
-                    if (c.currentHit == null && c.searchHits.isNotEmpty) c.searchNext();
-                    setState(() {});
-                    final hit = c.currentHit;
-                    if (hit != null) _scrollToHit(hit);
+                    _focusNearestHit();
                   }
                 });
                 setState(() {});
@@ -722,10 +739,7 @@ class _HomePageState extends State<HomePage> {
               onSubmitted: (v) {
                 _searchDebounce?.cancel();
                 c.search(v);
-                if (c.currentHit == null && c.searchHits.isNotEmpty) c.searchNext();
-                final hit = c.currentHit;
-                if (hit != null) _scrollToHit(hit);
-                setState(() {});
+                _focusNearestHit();
               },
             ),
           ),
@@ -794,6 +808,69 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  // ── 左侧抽屉：书架 / 大纲 / 书签 ──
+
+  Widget _buildSidePanel() {
+    final textColor = c.config.autoInvertText ? contrastTextOn(c.config.bgColor) : c.config.fgColor;
+    final accent = Color(c.config.highlightColor);
+    Widget tab(int index, IconData icon, String label, int count) {
+      final active = _sideTab == index;
+      return Expanded(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () => setState(() => _sideTab = index),
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 3, vertical: 5),
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            decoration: BoxDecoration(
+              color: active ? accent.withAlpha(28) : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Column(
+              children: [
+                Icon(icon, size: 17, color: active ? accent : Color(textColor).withAlpha(150)),
+                const SizedBox(height: 2),
+                Text('$label${count > 0 ? ' $count' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                        color: active ? accent : Color(textColor).withAlpha(170))),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Color(blendColor(c.config.bgColor, 0x000000, 0.05)),
+        border: Border(right: BorderSide(color: Colors.black.withAlpha(18))),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              tab(0, Icons.library_books_outlined, '书架', c.shelf.length),
+              tab(1, Icons.account_tree_outlined, '大纲', c.book?.chapters.length ?? 0),
+              tab(2, Icons.bookmarks_outlined, '书签', c.bookmarks.length),
+            ],
+          ),
+          Divider(height: 1, color: Colors.black.withAlpha(14)),
+          Expanded(
+            child: switch (_sideTab) {
+              1 => _buildOutline(),
+              2 => _buildBookmarkList(),
+              _ => _buildShelf(),
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
   // ── 书架 ──
 
   Widget _buildShelf() {
@@ -802,19 +879,14 @@ class _HomePageState extends State<HomePage> {
     final cardText = Color(contrastTextOn(cardBg.value));
     final accent = Color(c.config.highlightColor);
     return Container(
-      decoration: BoxDecoration(
-        color: Color(blendColor(c.config.bgColor, 0x000000, 0.05)),
-        border: Border(right: BorderSide(color: Colors.black.withAlpha(16))),
-      ),
+      decoration: const BoxDecoration(color: Colors.transparent),
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 6, 6),
+            padding: const EdgeInsets.fromLTRB(14, 6, 6, 4),
             child: Row(
               children: [
-                Text('书架', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Color(textColor))),
-                const SizedBox(width: 6),
-                Text('${c.shelf.length}', style: TextStyle(fontSize: 11, color: Color(textColor).withAlpha(130))),
+                Text('${c.shelf.length} 本', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Color(textColor))),
                 const Spacer(),
                 IconButton(
                   tooltip: '打开文件',
@@ -937,6 +1009,77 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Widget _buildBookmarkList() {
+    final textColor = c.config.autoInvertText ? contrastTextOn(c.config.bgColor) : c.config.fgColor;
+    final list = c.bookmarks;
+    if (list.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Text('还没有书签\n在正文上点右键 →「在此添加书签」',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, height: 1.7, color: Color(textColor).withAlpha(140))),
+        ),
+      );
+    }
+    final cardBg = Color(blendColor(c.config.bgColor, 0xFFFFFF, 0.62));
+    final cardText = Color(contrastTextOn(cardBg.value));
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 40),
+      itemCount: list.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (context, i) {
+        final m = list[i];
+        return Container(
+          decoration: BoxDecoration(
+            color: cardBg,
+            borderRadius: BorderRadius.circular(9),
+            border: Border.all(color: cardText.withAlpha(20)),
+          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(9),
+            onTap: () async {
+              await c.openBookmark(m);
+              if (mounted) setState(() {});
+            },
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(m.bookTitle, maxLines: 1, overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cardText)),
+                        const SizedBox(height: 3),
+                        Text(m.note.isEmpty ? '（无备注）' : m.note,
+                            maxLines: 2, overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: cardText.withAlpha(170))),
+                        const SizedBox(height: 3),
+                        Text(m.createdAt.replaceFirst('T', ' ').split('.').first,
+                            style: TextStyle(fontSize: 9.5, color: cardText.withAlpha(120))),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '删除书签',
+                    iconSize: 15,
+                    icon: Icon(Icons.delete_outline, color: cardText.withAlpha(120)),
+                    onPressed: () {
+                      c.removeBookmark(m.id);
+                      setState(() {});
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   // ── 正文 ──
 
   Widget _buildReader() {
@@ -1013,17 +1156,25 @@ class _HomePageState extends State<HomePage> {
         spans.add(TextSpan(text: s.text, style: st));
       } else {
         var cursor = 0;
+        final cur = c.currentHit;
         for (final r in ranges) {
           final a = r[0].clamp(0, s.text.length);
           final z = r[1].clamp(a, s.text.length);
           if (a > cursor) spans.add(TextSpan(text: s.text.substring(cursor, a), style: st));
           if (z > a) {
+            final isCurHit = cur != null &&
+                cur.sentence == gi &&
+                (cur.start - s.start) == a &&
+                (cur.end - s.start) == z;
+            final bg = isCurHit
+                ? const Color(0xFFF2994A)
+                : (isCurrent ? Color(blendColor(0xFFF2C94C, currentColor.value, 0.55)) : hitColor);
             spans.add(TextSpan(
               text: s.text.substring(a, z),
               style: st.copyWith(
-                backgroundColor: isCurrent ? Color(blendColor(0xFFF2C94C, currentColor.value, 0.55)) : hitColor,
+                backgroundColor: bg,
                 fontWeight: FontWeight.w700,
-                color: Color(contrastTextOn((isCurrent ? Color(blendColor(0xFFF2C94C, currentColor.value, 0.55)) : hitColor).value)),
+                color: Color(contrastTextOn(bg.value)),
               ),
             ));
           }
@@ -1331,38 +1482,7 @@ class _HomePageState extends State<HomePage> {
 
   // ── 弹窗：章节 / 书签 ──
 
-  void _showChapterPicker() {
-    final book = c.book;
-    if (book == null) return;
-    showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('章节（${book.chapters.length}）'),
-        content: SizedBox(
-          width: 460,
-          height: 460,
-          child: ListView.builder(
-            itemCount: book.chapters.length,
-            itemBuilder: (context, i) {
-              final ch = book.chapters[i];
-              final active = i == c.player.chapterIndex;
-              return ListTile(
-                dense: true,
-                selected: active,
-                contentPadding: EdgeInsets.only(left: 12.0 + (ch.level - 1) * 14),
-                title: Text(ch.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-                onTap: () {
-                  c.player.jumpTo(book.sentenceIndexAt(ch.start), autoplay: false);
-                  Navigator.pop(context);
-                },
-              );
-            },
-          ),
-        ),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
-      ),
-    );
-  }
+
 
   Future<void> _showAddBookmark() async {
     if (c.book == null) return;
@@ -1399,7 +1519,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _showBookmarks() {
-    showDialog<void>(context: context, builder: (_) => BookmarksDialog(controller: c));
+    setState(() {
+      _showShelf = true;
+      _sideTab = 2;
+    });
   }
 
   // ── 导出 MP3 ──
@@ -1703,8 +1826,13 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
                     isDense: true,
                     items: [
                       for (final e in widget.controller.config.engines)
-                        if (e.enabled)
-                          DropdownMenuItem(value: e.id, child: Text('${e.name}（${_kindLabel(e.kind)}）', style: const TextStyle(fontSize: 12.5))),
+                        DropdownMenuItem(
+                          value: e.id,
+                          child: Text(
+                            '${e.name}（${_kindLabel(e.kind)}）${e.enabled ? '' : ' · 未启用'}',
+                            style: const TextStyle(fontSize: 12.5),
+                          ),
+                        ),
                     ],
                     onChanged: (v) {
                       if (v == null) return;
@@ -2515,9 +2643,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
   // ── 日志 ──
 
   Widget _buildLogTab() {
-    return StatefulBuilder(
-      builder: (context, setLocal) {
-        final lines = AppLogger.tail(300);
+    return ValueListenableBuilder<int>(
+      valueListenable: AppLogger.revision,
+      builder: (context, _, __) {
+        final lines = AppLogger.tail(400);
         return Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
           child: Column(
@@ -2538,12 +2667,20 @@ class _SettingsDialogState extends State<SettingsDialog> {
                       AppLogger.setLevel(v);
                       c.config.logLevel = AppLogger.levelName(v);
                       ConfigStore.instance.scheduleSave();
-                      setLocal(() {});
                     },
                   ),
                   const Spacer(),
                   Text('${lines.length} 条', style: const TextStyle(fontSize: 11.5, color: Colors.black54)),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      AppLogger.refresh();
+                      _toast('已刷新');
+                    },
+                    icon: const Icon(Icons.refresh, size: 16),
+                    label: const Text('刷新'),
+                  ),
+                  const SizedBox(width: 6),
                   OutlinedButton.icon(
                     onPressed: () async {
                       final text = AppLogger.all.map((e) => e.text).join('\n');
@@ -2553,11 +2690,21 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     icon: const Icon(Icons.copy, size: 16),
                     label: const Text('复制'),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: Colors.redAccent),
+                    onPressed: () async {
+                      await AppLogger.clearAll();
+                      _toast('日志已清除');
+                    },
+                    icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+                    label: const Text('清除'),
+                  ),
+                  const SizedBox(width: 6),
                   OutlinedButton.icon(
                     onPressed: () => Process.run('explorer', [AppPaths.logs.path]),
                     icon: const Icon(Icons.folder_open, size: 16),
-                    label: const Text('日志目录'),
+                    label: const Text('目录'),
                   ),
                 ],
               ),
@@ -2570,16 +2717,20 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     color: const Color(0xFF1E1E1E),
                     borderRadius: BorderRadius.circular(6),
                   ),
-                  child: Scrollbar(
-                    child: ListView.builder(
-                      itemCount: lines.length,
-                      itemBuilder: (context, i) {
-                        final l = lines[lines.length - 1 - i];
-                        final color = l.level == 'E' ? const Color(0xFFFF7B72) : (l.level == 'D' ? const Color(0xFF8B949E) : const Color(0xFFB7C9C3));
-                        return Text(l.text, style: TextStyle(fontSize: 11, fontFamily: 'Consolas', color: color));
-                      },
-                    ),
-                  ),
+                  child: lines.isEmpty
+                      ? const Center(child: Text('暂无日志', style: TextStyle(fontSize: 12, color: Color(0xFF8B949E))))
+                      : Scrollbar(
+                          child: ListView.builder(
+                            itemCount: lines.length,
+                            itemBuilder: (context, i) {
+                              final l = lines[lines.length - 1 - i];
+                              final color = l.level == 'E'
+                                  ? const Color(0xFFFF7B72)
+                                  : (l.level == 'D' ? const Color(0xFF8B949E) : const Color(0xFFB7C9C3));
+                              return Text(l.text, style: TextStyle(fontSize: 11, fontFamily: 'Consolas', color: color));
+                            },
+                          ),
+                        ),
                 ),
               ),
             ],
@@ -2654,7 +2805,9 @@ class _EngineEditorState extends State<EngineEditor> {
   void _save() {
     _draft.name = _name.text.trim().isEmpty ? _draft.name : _name.text.trim();
     _draft.fishKey = _fishKey.text.trim();
-    _draft.fishModel = _fishModel.text.trim();
+    _draft.fishModel = _fishModel.text.trim().isEmpty ? defaultFishModel : _fishModel.text.trim();
+    if (_draft.kind == EngineKind.fish && _draft.fishKey.isNotEmpty) _draft.enabled = true;
+    if (_draft.kind == EngineKind.custom && _draft.custom.url.trim().isNotEmpty) _draft.enabled = true;
     _draft.voice = _voice.text.trim().isEmpty ? _draft.voice : _voice.text.trim();
     _draft.route.host = _host.text.trim().isEmpty ? '127.0.0.1' : _host.text.trim();
     _draft.route.port = int.tryParse(_port.text.trim()) ?? 7890;
@@ -3333,4 +3486,3 @@ class _SectionTitle extends StatelessWidget {
     );
   }
 }
-//（注：内容由AI生成）

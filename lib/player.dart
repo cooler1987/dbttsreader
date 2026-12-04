@@ -36,9 +36,9 @@ class AudioSink {
   /// 优先内存播放（MemoryAudioSource 语义），失败后永久降级到双缓冲临时文件
   Future<void> playBytes(Uint8List bytes) async {
     await _ensureInit();
+    if (Platform.isWindows) _memoryOk = false;
     if (_memoryOk) {
       try {
-        await _player.stop();
         await _player.play(BytesSource(bytes));
         if (await _waitStarted(const Duration(milliseconds: 1500))) return;
         // 播放器接受了字节流却没有真正起播（部分 Windows 解码后端会静默失败）：降级到文件
@@ -53,7 +53,6 @@ class AudioSink {
     _slot = _slot == 0 ? 1 : 0;
     final file = File(p.join(AppPaths.temp.path, 'single_play_buffer_$slot.mp3'));
     await file.writeAsBytes(bytes, flush: true);
-    await _player.stop();
     await _player.play(DeviceFileSource(file.path));
   }
 
@@ -92,26 +91,27 @@ class AudioSink {
     }
   }
 
-  /// 轮询等待播放结束（暂停期间不消耗超时，避免恢复后跳句）
+  /// 等待播放结束：以 completed 事件为准，轮询仅 35ms，避免人为拉长句间空档
   Future<void> waitFinished(Duration timeout, bool Function() aborted) async {
     var deadline = DateTime.now().add(timeout);
-    var seenPlaying = false;
-    var stoppedSince = DateTime.now();
+    var started = false;
+    var silenceSince = DateTime.now();
     while (true) {
       if (aborted()) return;
       final s = _state;
       if (s == PlayerState.playing) {
-        seenPlaying = true;
-        stoppedSince = DateTime.now();
+        started = true;
+        silenceSince = DateTime.now();
       } else if (s == PlayerState.completed) {
         return;
       } else if (s == PlayerState.stopped) {
-        if (seenPlaying && DateTime.now().difference(stoppedSince).inMilliseconds > 300) return;
+        // 起播前/结束后都会是 stopped；起播后连续 120ms 未恢复才视为播完
+        if (started && DateTime.now().difference(silenceSince).inMilliseconds > 120) return;
       } else if (s == PlayerState.paused) {
-        deadline = deadline.add(const Duration(milliseconds: 100));
+        deadline = deadline.add(const Duration(milliseconds: 60));
       }
       if (DateTime.now().isAfter(deadline)) return;
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await Future<void>.delayed(const Duration(milliseconds: 35));
     }
   }
 
@@ -380,6 +380,8 @@ class ReaderPlayer extends ChangeNotifier {
 
       speechState = playing ? '朗读中' : '已暂停';
       _notify();
+      // 关键：一开播就去合成后面 N 句，利用本句播放时间填缓存，减少句间停顿
+      _prefetchNear();
       try {
         await _sink.playBytes(data);
       } catch (e, st) {
@@ -402,7 +404,6 @@ class ReaderPlayer extends ChangeNotifier {
       }
       if (!_active || sid != _session) return;
 
-      _prefetchNear();
       if (index + 1 >= sentences.length) {
         _finish();
         return;
@@ -829,6 +830,10 @@ class ReaderController extends ChangeNotifier {
 
   void switchEngine(String id) {
     final cfg = config.engines.firstWhere((e) => e.id == id, orElse: () => config.engines.first);
+    if (!cfg.enabled) {
+      if (cfg.kind == EngineKind.fish && cfg.fishKey.trim().isNotEmpty) cfg.enabled = true;
+      if (cfg.kind == EngineKind.custom && cfg.custom.url.trim().isNotEmpty) cfg.enabled = true;
+    }
     config.activeEngineId = cfg.id;
     final tts = EngineFactory.create(cfg);
     player.setEngine(tts, voice: cfg.voice.isEmpty ? tts.defaultVoice : cfg.voice);
@@ -1146,4 +1151,3 @@ class ReaderController extends ChangeNotifier {
     super.dispose();
   }
 }
-//（注：内容由AI生成）
