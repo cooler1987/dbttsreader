@@ -1,0 +1,69 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: 生成 Windows runner 骨架
+        # 仓库里只有 lib/ 与 pubspec.yaml，需要先补齐 windows/ 平台目录。
+        # 在临时子目录里生成，只把 windows/ 拷回来，绝不会动 lib/、pubspec.yaml。
+        run: |
+          flutter create --platforms=windows --project-name tts_reader .win_tmp
+          if (-not (Test-Path ".win_tmp\windows")) { throw "windows 模板生成失败" }
+          Copy-Item -Recurse -Force ".win_tmp\windows" ".\windows"
+          Remove-Item -Recurse -Force ".win_tmp"
+        shell: pwsh
+
+      - name: 调整窗口标题与尺寸
+        run: |
+          $f = "windows\runner\main.cpp"
+          $c = Get-Content $f -Raw
+          $c = $c -replace 'L"tts_reader"', 'L"TTS Reader"'
+          $c = $c -replace 'Size size\(1280, 720\)', 'Size size(1180, 820)'
+          Set-Content -Path $f -Value $c -NoNewline -Encoding UTF8
+        shell: pwsh
+
+      - name: 拉取依赖
+        run: flutter pub get
+
+      - name: 静态检查
+        run: flutter analyze
+
+      - name: 构建 Release
+        run: flutter build windows --release
+
+      - name: 打包绿色便携版
+        # zip 根目录直接是 exe + dll + data，不套第二层
+        run: |
+          $rel = "build\windows\x64\runner\Release"
+          if (-not (Test-Path $rel)) { throw "构建产物不存在：$rel" }
+          Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path dist\TtsReader | Out-Null
+          Copy-Item -Path "$rel\*" -Destination dist\TtsReader -Recurse -Force
+          New-Item -ItemType Directory -Force -Path dist\TtsReader\tts_data | Out-Null
+          Compress-Archive -Path dist\TtsReader\* -DestinationPath dist\TtsReader-win10-x64.zip -Force
+        shell: pwsh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: TtsReader-win10-x64
+          path: dist/TtsReader-win10-x64.zip
+          retention-days: 30
