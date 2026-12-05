@@ -1139,7 +1139,7 @@ class AppConfig {
     cfg.autoInvertText = asBool(m['autoInvertText'], true);
     cfg.keepSidebarDocked = asBool(m['keepSidebarDocked'], true);
     cfg.fontSize = asDouble(m['fontSize'], 17).clamp(12, 32).toDouble();
-    cfg.lineHeight = asDouble(m['lineHeight'], 1.2, 2.6).toDouble();
+    cfg.lineHeight = asDouble(m['lineHeight'], 1.2).clamp(1.2, 2.6).toDouble();
     cfg.bgColor = m.containsKey('bgColor') ? asInt(m['bgColor'], 0xFFF6F1E7) : 0xFFF6F1E7;
     cfg.fgColor = m.containsKey('fgColor') ? asInt(m['fgColor'], 0xFF262626) : 0xFF262626;
     cfg.highlightColor = m.containsKey('highlightColor')
