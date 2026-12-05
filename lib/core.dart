@@ -2,12 +2,11 @@
 // core.dart —— 基础设施层：路径、日志、配置模型、网络路由、指纹、连接池、并发闸门
 // 依赖：仅 Flutter / dart:io / crypto / http
 // ============================================================================
-
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -15,21 +14,19 @@ import 'package:http/io_client.dart';
 import 'package:path/path.dart' as p;
 
 // ────────────────────────────── 便携路径 ──────────────────────────────
-
 class AppPaths {
   static Directory root = Directory.current;
   static bool portable = true;
-
   static Directory get logs => Directory(p.join(root.path, 'logs'));
   static Directory get cache => Directory(p.join(root.path, 'cache'));
   static Directory get cacheBooks => Directory(p.join(cache.path, 'books'));
   static Directory get configDir => Directory(p.join(root.path, 'config'));
   static Directory get temp => Directory(p.join(root.path, 'temp'));
-
   static File get configFile => File(p.join(configDir.path, 'config.json'));
   static File get cacheIndex => File(p.join(cache.path, 'index.json'));
 
   /// 绿色版策略：所有数据放在 exe 同级 tts_data 目录；若不可写则退回 LOCALAPPDATA。
+  /// 注意：书籍本身永远直接读原始路径，这里只存配置/日志/解析缓存，不复制图书。
   static Future<void> init() async {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final preferred = Directory(p.join(exeDir, 'tts_data'));
@@ -45,18 +42,42 @@ class AppPaths {
       if (!d.existsSync()) d.createSync(recursive: true);
     }
     _sweepTemp();
+    _sweepOldLogs();
   }
 
-  /// 上次异常退出可能遗留的音频管道文件
+  /// 上次异常退出遗留的音频管道文件 / 导出分片目录。
+  /// 按修改时间兜底（24 小时前的才删）：双开实例时不会误删对方正在用的文件。
   static void _sweepTemp() {
     try {
-      for (final f in temp.listSync().whereType<File>()) {
-        final name = p.basename(f.path);
-        if (name.endsWith('.mp3') || name.startsWith('single_play_buffer') || name.startsWith('buf_')) {
-          try {
+      final cutoff = DateTime.now().subtract(const Duration(hours: 24));
+      for (final e in temp.listSync()) {
+        try {
+          final name = p.basename(e.path);
+          if (!e.statSync().modified.isBefore(cutoff)) continue;
+          if (e is File &&
+              (name.endsWith('.mp3') ||
+                  name.startsWith('pipe_') ||
+                  name.startsWith('single_play_buffer') ||
+                  name.startsWith('buf_'))) {
+            e.deleteSync();
+          } else if (e is Directory && name.startsWith('export_')) {
+            e.deleteSync(recursive: true);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  /// 日志保留 14 天，避免常年累积
+  static void _sweepOldLogs() {
+    try {
+      final cutoff = DateTime.now().subtract(const Duration(days: 14));
+      for (final f in logs.listSync().whereType<File>()) {
+        try {
+          if (p.basename(f.path).startsWith('app_') && f.statSync().modified.isBefore(cutoff)) {
             f.deleteSync();
-          } catch (_) {}
-        }
+          }
+        } catch (_) {}
       }
     } catch (_) {}
   }
@@ -75,7 +96,6 @@ class AppPaths {
 }
 
 // ────────────────────────────── 三级日志 ──────────────────────────────
-
 enum LogLevel { error, info, all }
 
 class LogLine {
@@ -83,7 +103,6 @@ class LogLine {
   final String level;
   final String message;
   LogLine(this.time, this.level, this.message);
-
   String get text {
     final t = '${_two(time.month)}-${_two(time.day)} ${_two(time.hour)}:${_two(time.minute)}:${_two(time.second)}.${time.millisecond.toString().padLeft(3, '0')}';
     return '[$t][$level] $message';
@@ -97,17 +116,14 @@ class AppLogger {
 
   /// 界面用 ValueListenableBuilder 刷新；内部做了节流，避免每写一行就重建 UI
   static final ValueNotifier<int> revision = ValueNotifier<int>(0);
-
-  static final List<LogLine> _ring = <LogLine>[];
+  static final Queue<LogLine> _ring = ListQueue<LogLine>();
   static final List<String> _pending = <String>[];
   static IOSink? _sink;
   static File? _file;
   static bool _ready = false;
-
   static const int _maxRing = 1200;
   static const int _rotateBytes = 4 * 1024 * 1024;
   static const int _flushEveryLines = 12;
-
   static int _linesSinceRotate = 0;
   static int _linesSinceFlush = 0;
   static Timer? _flushTimer;
@@ -149,9 +165,8 @@ class AppLogger {
     } catch (_) {}
   }
 
-  /// 退出前调用：确保最后一批日志落盘
+  /// 外部兜底 flush：只刷盘，不再取消内部定时器（旧实现会把 2s 节流永久杀掉）
   static Future<void> flushNow() async {
-    _flushTimer?.cancel();
     try {
       await _sink?.flush();
     } catch (_) {}
@@ -210,14 +225,12 @@ class AppLogger {
   static void _emit(String lv, String message, [String? detail]) {
     final msg = detail == null || detail.isEmpty ? message : '$message | $detail';
     final line = LogLine(DateTime.now(), lv, msg);
-    _ring.add(line);
-    if (_ring.length > _maxRing) _ring.removeAt(0);
+    _ring.addLast(line);
+    if (_ring.length > _maxRing) _ring.removeFirst();
     _signalRevision();
-
     final lvIndex = (lv == 'E' ? 0 : (lv == 'I' ? 1 : 2));
     final filterIndex = (level == LogLevel.error ? 0 : (level == LogLevel.info ? 1 : 2));
     if (lvIndex > filterIndex) return;
-
     if (_ready && _sink != null) {
       try {
         _sink!.write('${line.text}\n');
@@ -243,20 +256,17 @@ class AppLogger {
   }
 
   static void info(String message, [String? detail]) => _emit('I', message, detail);
-
   static void debug(String message, [String? detail]) => _emit('D', message, detail);
 
   static List<LogLine> tail(int count) {
-    if (count >= _ring.length) return List<LogLine>.from(_ring);
-    return _ring.sublist(_ring.length - count);
+    final list = _ring.toList();
+    if (count >= list.length) return list;
+    return list.sublist(list.length - count);
   }
 
-  static List<LogLine> get all => List<LogLine>.from(_ring);
-
+  static List<LogLine> get all => _ring.toList();
   static void setLevel(LogLevel value) => level = value;
-
   static String levelName(LogLevel value) => value.name;
-
   static LogLevel levelFromName(String name) {
     switch (name) {
       case 'error':
@@ -309,7 +319,6 @@ class AppLogger {
 }
 
 // ────────────────────────────── 通用工具 ──────────────────────────────
-
 String md5Hex(String input) => md5.convert(utf8.encode(input)).toString();
 
 String formatFileSize(int bytes) {
@@ -405,18 +414,14 @@ int blendColor(int fg, int bg, double alpha) {
 }
 
 // ────────────────────────────── 并发闸门 ──────────────────────────────
-
-/// 限制同时进行的合成请求数（正文 1 句 + 预读共用同一个闸门）
+/// 限制同时进行的合成请求数（正文 1 句 + 预读 + 导出共用同一个闸门）
 class Semaphore {
   Semaphore(this.max);
-
   final int max;
   int _running = 0;
   final List<Completer<void>> _waiters = <Completer<void>>[];
-
   int get running => _running;
   int get waiting => _waiters.length;
-
   Future<void> acquire() async {
     if (_running < max) {
       _running++;
@@ -437,21 +442,17 @@ class Semaphore {
 }
 
 // ────────────────────────────── 网络路由 ──────────────────────────────
-
 enum RouteMode { direct, system, custom }
 
 class NetworkRoute {
   RouteMode mode;
   String host;
   int port;
-
   NetworkRoute({this.mode = RouteMode.system, this.host = '127.0.0.1', this.port = 7890});
-
   factory NetworkRoute.direct() => NetworkRoute(mode: RouteMode.direct);
   factory NetworkRoute.system() => NetworkRoute(mode: RouteMode.system);
   factory NetworkRoute.custom(String host, int port) =>
       NetworkRoute(mode: RouteMode.custom, host: host, port: port);
-
   factory NetworkRoute.fromJson(dynamic raw) {
     if (raw is String) {
       // 旧版字段：'none' / 'system' / 'host:port'
@@ -481,7 +482,6 @@ class NetworkRoute {
   }
 
   Map<String, dynamic> toJson() => {'mode': mode.name, 'host': host, 'port': port};
-
   String get label {
     switch (mode) {
       case RouteMode.direct:
@@ -500,7 +500,6 @@ class NetworkRoute {
 class ProxyResolver {
   static String? _cached;
   static DateTime _cachedAt = DateTime.fromMillisecondsSinceEpoch(0);
-
   static Future<String?> detectSystemProxy({bool force = false}) async {
     final now = DateTime.now();
     if (!force && now.difference(_cachedAt).inSeconds < 25) return _cached;
@@ -584,20 +583,12 @@ class ProxyResolver {
 class HttpClientFactory {
   static final Map<String, http.Client> _cache = <String, http.Client>{};
 
-  /// 同一个路由复用同一个 client（长连接），不再每合成一句握手一次
+  /// 同一个路由复用同一个 client（长连接）。
+  /// 缓存键包含"实际解析出的代理"：系统代理中途开/关时自然换新连接，不会拿旧池子硬撑。
   static Future<http.Client> create(
     NetworkRoute route, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
-    final key = '${route.key}|${timeout.inSeconds}';
-    final cached = _cache[key];
-    if (cached != null) return cached;
-
-    final io = HttpClient()
-      ..connectionTimeout = timeout
-      ..idleTimeout = const Duration(seconds: 60)
-      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TtsReader/1.0';
-
     String? proxy;
     switch (route.mode) {
       case RouteMode.direct:
@@ -610,15 +601,45 @@ class HttpClientFactory {
         proxy = '${route.host.trim()}:${route.port}';
         break;
     }
-    if (proxy != null && proxy.contains(':') && proxy.isNotEmpty) {
-      final v = proxy;
-      io.findProxy = (uri) => 'PROXY $v';
-    } else {
-      io.findProxy = (uri) => 'DIRECT';
-    }
+    if (proxy != null && (proxy.isEmpty || !proxy.contains(':'))) proxy = null;
+    final key = '${route.key}|${timeout.inSeconds}|${proxy ?? 'direct'}';
+    final cached = _cache[key];
+    if (cached != null) return cached;
+    final io = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = const Duration(seconds: 60)
+      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TtsReader/1.1';
+    final v = proxy;
+    io.findProxy = (uri) {
+      // 本地中转 / 内网服务必须绕过代理，否则开了系统代理就连不上 127.0.0.1 的引擎
+      if (v == null || _isLocalHost(uri.host)) return 'DIRECT';
+      return 'PROXY $v';
+    };
     final client = IOClient(io);
     _cache[key] = client;
+    // 系统代理反复切换时避免池子无限增长
+    while (_cache.length > 12) {
+      final oldest = _cache.keys.first;
+      try {
+        _cache.remove(oldest)?.close();
+      } catch (_) {}
+    }
     return client;
+  }
+
+  static bool _isLocalHost(String host) {
+    final h = host.toLowerCase();
+    if (h == 'localhost' || h == '::1' || h == '0.0.0.0' || h.startsWith('127.')) return true;
+    if (!h.contains('.')) return true; // 内网短主机名
+    if (h.startsWith('10.') || h.startsWith('192.168.')) return true;
+    if (h.startsWith('172.')) {
+      final parts = h.split('.');
+      if (parts.length == 4) {
+        final second = int.tryParse(parts[1]) ?? -1;
+        if (second >= 16 && second <= 31) return true;
+      }
+    }
+    return false;
   }
 
   /// 路由或代理配置变化后调用，丢弃旧连接
@@ -644,7 +665,6 @@ class HttpClientFactory {
 }
 
 // ────────────────────────────── 书籍标识 / 指纹 ──────────────────────────────
-
 class BookId {
   /// 书的主键固定用路径，改内容不会变身份（指纹只用于判断是否需要重新解析）
   static String ofPath(String path) => md5Hex('path|${path.toLowerCase()}');
@@ -652,9 +672,11 @@ class BookId {
 }
 
 class BookFingerprint {
-  /// 文件大小 + 头尾各 4KB 的 MD5，避免整本读取；用于判断缓存是否过期
+  /// 文件大小 + 修改时间 + 头尾各 4KB 的 MD5。
+  /// 加入 mtime 后，文件中段被改动也能正确失效缓存（旧版只取头尾会漏判）。
   static String ofFile(String path, int size) {
     try {
+      final mtime = File(path).lastModifiedSync().millisecondsSinceEpoch;
       final raf = File(path).openSync(mode: FileMode.read);
       try {
         final headLen = math.min(4096, size);
@@ -662,7 +684,7 @@ class BookFingerprint {
         final tailOffset = math.max(0, size - 4096);
         raf.setPositionSync(tailOffset);
         final tail = raf.readSync(math.min(4096, size));
-        return md5Hex('file|$size|${md5.convert(head)}|${md5.convert(tail)}');
+        return md5Hex('file|$size|$mtime|${md5.convert(head)}|${md5.convert(tail)}');
       } finally {
         raf.closeSync();
       }
@@ -676,7 +698,6 @@ class BookFingerprint {
 }
 
 // ────────────────────────────── 引擎配置模型 ──────────────────────────────
-
 enum EngineKind { microsoft, fish, custom }
 
 /// Fish Audio 官方示例发音人（直接可用，不必再挑模型）
@@ -686,6 +707,10 @@ const String defaultFishVoiceId = 'a688f2129bea41d1ae6042462892ecf8';
 const String legacyFishModelVoice = 's3-pro-free';
 const String defaultFishModel = 's2.1-pro-free';
 
+/// 音质档位：默认 64kbps，可选 128kbps
+const List<int> audioBitrateChoices = <int>[64, 128];
+int normalizeBitrate(int v) => v >= 128 ? 128 : 64;
+
 /// 用户自建发音人（可改名、删除）
 class VoiceEntry {
   String id;
@@ -693,7 +718,6 @@ class VoiceEntry {
   String engineId;
   String voiceId;
   String note;
-
   VoiceEntry({
     required this.id,
     required this.name,
@@ -701,7 +725,6 @@ class VoiceEntry {
     required this.voiceId,
     this.note = '',
   });
-
   factory VoiceEntry.fromJson(dynamic raw) {
     final m = asMap(raw);
     return VoiceEntry(
@@ -720,19 +743,16 @@ class VoiceEntry {
         'voiceId': voiceId,
         'note': note,
       };
-
   VoiceEntry clone() => VoiceEntry.fromJson(jsonDecode(jsonEncode(toJson())));
 }
 
 enum BodyMode { json, text, none }
-
 enum ResponseMode { bytes, base64Json, urlJson }
 
 class HeaderPair {
   String name;
   String value;
   HeaderPair({this.name = '', this.value = ''});
-
   factory HeaderPair.fromJson(dynamic raw) {
     final m = asMap(raw);
     return HeaderPair(name: asString(m['name']), value: asString(m['value']));
@@ -750,7 +770,6 @@ class CustomRequest {
   ResponseMode responseMode;
   String fieldPath;
   int timeoutSec;
-
   CustomRequest({
     this.method = 'POST',
     this.url = '',
@@ -761,7 +780,6 @@ class CustomRequest {
     this.fieldPath = 'data',
     this.timeoutSec = 60,
   }) : headers = headers ?? <HeaderPair>[];
-
   factory CustomRequest.fromJson(dynamic raw) {
     final m = asMap(raw);
     final modeStr = asString(m['bodyMode'], 'json');
@@ -792,7 +810,6 @@ class CustomRequest {
         'fieldPath': fieldPath,
         'timeoutSec': timeoutSec,
       };
-
   CustomRequest clone() => CustomRequest.fromJson(jsonDecode(jsonEncode(toJson())));
 }
 
@@ -804,16 +821,13 @@ class EngineConfig {
   NetworkRoute route;
   String voice;
   int bitrate;
-
   // Fish Audio
   String fishKey;
   String fishModel;
   String fishFormat;
   String fishLatency;
-
   // 自定义 REST
   CustomRequest custom;
-
   EngineConfig({
     required this.id,
     required this.name,
@@ -829,7 +843,6 @@ class EngineConfig {
     CustomRequest? custom,
   })  : route = route ?? NetworkRoute.system(),
         custom = custom ?? CustomRequest();
-
   static EngineConfig microsoft() => EngineConfig(
         id: 'ms',
         name: '微软官方引擎',
@@ -838,7 +851,6 @@ class EngineConfig {
         voice: 'zh-CN-XiaoxiaoNeural',
         bitrate: 64,
       );
-
   static EngineConfig fish() => EngineConfig(
         id: 'fish',
         name: 'Fish Audio',
@@ -846,8 +858,8 @@ class EngineConfig {
         enabled: true,
         voice: defaultFishVoiceId,
         fishModel: defaultFishModel,
+        bitrate: 64,
       );
-
   static EngineConfig customEngine() => EngineConfig(
         id: 'custom_1',
         name: '自定义引擎',
@@ -856,7 +868,6 @@ class EngineConfig {
         voice: 'default',
         custom: CustomRequest(),
       );
-
   factory EngineConfig.fromJson(dynamic raw) {
     final m = asMap(raw);
     final kindStr = asString(m['kind'], 'microsoft');
@@ -880,7 +891,7 @@ class EngineConfig {
       enabled: asBool(m['enabled'], true),
       route: NetworkRoute.fromJson(m['route'] ?? m['proxy'] ?? m['proxyMode']),
       voice: voice,
-      bitrate: asInt(m['bitrate'], 64),
+      bitrate: normalizeBitrate(asInt(m['bitrate'], 64)),
       fishKey: asString(m['fishKey']),
       fishModel: fishModel,
       fishFormat: asString(m['fishFormat'], 'mp3'),
@@ -903,32 +914,31 @@ class EngineConfig {
         'fishLatency': fishLatency,
         'custom': custom.toJson(),
       };
-
   EngineConfig clone() => EngineConfig.fromJson(jsonDecode(jsonEncode(toJson())));
 }
 
 // ────────────────────────────── 阅读配置模型 ──────────────────────────────
-
 class SentenceRule {
+  /// 默认终止符含英文句号（splitSentences 内有缩写/小数/URL 保护）
+  static const String defaultTerminators = '。！？!?；;….';
+  static const String defaultClosers = '”’」』）)】》"\' ';
   String terminators;
   String closers;
   int minLen;
   int maxLen;
   bool mergeShort;
-
   SentenceRule({
-    this.terminators = '。！？!?；;…',
-    this.closers = '”’」』）)】》"\'',
+    this.terminators = defaultTerminators,
+    this.closers = defaultClosers,
     this.minLen = 6,
     this.maxLen = 140,
     this.mergeShort = true,
   });
-
   factory SentenceRule.fromJson(dynamic raw) {
     final m = asMap(raw);
     return SentenceRule(
-      terminators: asString(m['terminators'], '。！？!?；;…'),
-      closers: asString(m['closers'], '”’」』）)】》"\' '),
+      terminators: asString(m['terminators'], defaultTerminators),
+      closers: asString(m['closers'], defaultClosers),
       minLen: asInt(m['minLen'], 6).clamp(2, 60).toInt(),
       maxLen: asInt(m['maxLen'], 140).clamp(20, 600).toInt(),
       mergeShort: asBool(m['mergeShort'], true),
@@ -942,7 +952,6 @@ class SentenceRule {
         'maxLen': maxLen,
         'mergeShort': mergeShort,
       };
-
   String get signature => '$terminators|$closers|$minLen|$maxLen|$mergeShort';
 }
 
@@ -959,7 +968,6 @@ class BookEntry {
 
   /// 打开时的文件指纹，用来判断源文件是否被改过
   String fingerprint;
-
   BookEntry({
     required this.id,
     required this.title,
@@ -972,9 +980,12 @@ class BookEntry {
     this.lastReadAt = '',
     this.fingerprint = '',
   });
-
   double get progress => totalChars <= 0 ? 0 : (charOffset / totalChars).clamp(0.0, 1.0).toDouble();
 
+  /// 完整文件名（含后缀）；剪贴板等无路径条目退回标题
+  String get fileName => path.isEmpty ? title : p.basename(path);
+  String get ext => path.isEmpty ? format : p.extension(path).replaceFirst('.', '').toLowerCase();
+  String get dirPath => path.isEmpty ? '' : p.dirname(path);
   factory BookEntry.fromJson(dynamic raw) {
     final m = asMap(raw);
     return BookEntry(
@@ -1013,7 +1024,6 @@ class Bookmark {
   int sentenceIndex;
   String note;
   String createdAt;
-
   Bookmark({
     required this.id,
     required this.bookId,
@@ -1023,7 +1033,6 @@ class Bookmark {
     this.note = '',
     this.createdAt = '',
   });
-
   factory Bookmark.fromJson(dynamic raw) {
     final m = asMap(raw);
     return Bookmark(
@@ -1050,42 +1059,39 @@ class Bookmark {
 
 class AppConfig {
   int version = 5;
-
   List<EngineConfig> engines = <EngineConfig>[];
   String activeEngineId = 'ms';
-
   double speed = 1.75;
+
+  /// 导出并发默认值（播放并发统一由 prefetchDepth 决定，不再两个旋钮打架）
   int poolSize = 4;
 
   /// 句与句之间的停顿（毫秒），默认 200
   int sentenceGapMs = 200;
 
-  /// 并发预读句数（3–10）
+  /// 并发预读句数（3–10），同时就是播放合成闸门宽度
   int prefetchDepth = 4;
 
   /// 用户自建发音人
   List<VoiceEntry> voices = <VoiceEntry>[];
-
   bool autoCenter = true;
+
+  /// 开：文字色随背景亮度自动反转；关：使用用户自选文字色
   bool autoInvertText = true;
+
+  /// 侧栏展开状态（持久化）
   bool keepSidebarDocked = true;
   double fontSize = 17;
   double lineHeight = 1.75;
-
   int bgColor = 0xFFF6F1E7;
   int fgColor = 0xFF262626;
   int highlightColor = 0xFFFFD54F;
-
   SentenceRule rule = SentenceRule();
-
   List<BookEntry> shelf = <BookEntry>[];
   List<Bookmark> bookmarks = <Bookmark>[];
   Map<String, int> positions = <String, int>{};
-
   String lastBookId = '';
-  String sentenceCacheSign = '';
   String logLevel = 'all';
-
   AppConfig() {
     engines = [EngineConfig.microsoft(), EngineConfig.fish(), EngineConfig.customEngine()];
     ensureDefaultVoices();
@@ -1108,15 +1114,12 @@ class AppConfig {
 
   List<VoiceEntry> voicesOf(String engineId) =>
       voices.where((v) => v.engineId == engineId).toList();
-
   EngineConfig? get activeEngine {
     for (final e in engines) {
       if (e.id == activeEngineId) return e;
     }
     return engines.isEmpty ? null : engines.first;
   }
-
-  bool get darkText => autoInvertText ? luminanceOf(bgColor) > 0.5 : false;
 
   factory AppConfig.fromJson(dynamic raw) {
     final m = asMap(raw);
@@ -1136,20 +1139,18 @@ class AppConfig {
     cfg.autoInvertText = asBool(m['autoInvertText'], true);
     cfg.keepSidebarDocked = asBool(m['keepSidebarDocked'], true);
     cfg.fontSize = asDouble(m['fontSize'], 17).clamp(12, 32).toDouble();
-    cfg.lineHeight = asDouble(m['lineHeight'], 1.75).clamp(1.2, 2.6).toDouble();
+    cfg.lineHeight = asDouble(m['lineHeight'], 1.2, 2.6).toDouble();
     cfg.bgColor = m.containsKey('bgColor') ? asInt(m['bgColor'], 0xFFF6F1E7) : 0xFFF6F1E7;
     cfg.fgColor = m.containsKey('fgColor') ? asInt(m['fgColor'], 0xFF262626) : 0xFF262626;
     cfg.highlightColor = m.containsKey('highlightColor')
         ? asInt(m['highlightColor'], 0xFFFFD54F)
         : 0xFFFFD54F;
     cfg.rule = SentenceRule.fromJson(m['rule']);
-
     cfg.shelf = asList(m['shelf']).map((e) => BookEntry.fromJson(e)).toList();
     cfg.bookmarks = asList(m['bookmarks']).map((e) => Bookmark.fromJson(e)).toList();
     final posRaw = asMap(m['positions']);
     cfg.positions = posRaw.map((k, v) => MapEntry(k, asInt(v)));
     cfg.lastBookId = asString(m['lastBookId']);
-    cfg.sentenceCacheSign = asString(m['sentenceCacheSign']);
     cfg.logLevel = asString(m['logLevel'], 'all');
     final hasVoices = m.containsKey('voices');
     cfg.voices = asList(m['voices']).map((e) => VoiceEntry.fromJson(e)).toList();
@@ -1180,24 +1181,23 @@ class AppConfig {
         'bookmarks': bookmarks.map((e) => e.toJson()).toList(),
         'positions': positions,
         'lastBookId': lastBookId,
-        'sentenceCacheSign': sentenceCacheSign,
         'logLevel': logLevel,
       };
 }
 
 // ────────────────────────────── 配置存储 ──────────────────────────────
-
 class ConfigStore {
   static final ConfigStore instance = ConfigStore._();
   ConfigStore._();
-
   AppConfig config = AppConfig();
   Timer? _debounce;
   bool loaded = false;
-
   bool _saving = false;
   bool _dirty = false;
 
+  /// 上次成功写盘的序列化结果：内容没变就跳过写盘（10 秒兜底 flush 不再空转磁盘）
+  String? _lastSaved;
+  String _encode() => const JsonEncoder.withIndent('  ').convert(config.toJson());
   Future<AppConfig> load() async {
     try {
       var f = AppPaths.configFile;
@@ -1225,6 +1225,7 @@ class ConfigStore {
         if (bad.existsSync()) bad.renameSync('${bad.path}.broken');
       } catch (_) {}
     }
+    _lastSaved = _encode();
     loaded = true;
     return config;
   }
@@ -1255,13 +1256,12 @@ class ConfigStore {
 
   Future<void> _writeOnce() async {
     try {
+      final json = _encode();
+      if (json == _lastSaved) return;
       final f = AppPaths.configFile;
       if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
       final tmp = File('${f.path}.tmp');
-      await tmp.writeAsString(
-        const JsonEncoder.withIndent('  ').convert(config.toJson()),
-        flush: true,
-      );
+      await tmp.writeAsString(json, flush: true);
       final bak = File('${f.path}.bak');
       if (bak.existsSync()) {
         try {
@@ -1274,6 +1274,7 @@ class ConfigStore {
         } catch (_) {}
       }
       await tmp.rename(f.path);
+      _lastSaved = json;
       if (bak.existsSync()) {
         try {
           bak.deleteSync();
@@ -1286,7 +1287,6 @@ class ConfigStore {
 }
 
 // ────────────────────────────── 备份 / 恢复 ──────────────────────────────
-
 class BackupService {
   static String export(AppConfig config) {
     final data = config.toJson();
