@@ -1,10 +1,11 @@
 name: build-windows
-
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
-
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   windows:
     # 关键：windows-latest 已切到带 Visual Studio 2026(v18) 的镜像，
@@ -13,11 +14,9 @@ jobs:
     # 固定 windows-2022（自带 VS2022 17.x）即可稳定出包。
     runs-on: windows-2022
     timeout-minutes: 60
-
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
-
       - name: 打印 Visual Studio 信息
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -27,14 +26,18 @@ jobs:
             Write-Host "vswhere 不存在"
           }
         shell: pwsh
-
       - name: 安装 Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.24.5'
           channel: stable
           cache: true
-
+      - name: 缓存 Pub 依赖
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\Pub\Cache
+          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml') }}
+          restore-keys: pub-${{ runner.os }}-
       - name: 生成 Windows runner 骨架
         # 仓库里只有 lib/ 与 pubspec.yaml，需要先补齐 windows/ 平台目录。
         # 在临时子目录里生成，只把 windows/ 拷回来，绝不会动 lib/、pubspec.yaml。
@@ -44,7 +47,6 @@ jobs:
           Copy-Item -Recurse -Force ".win_tmp\windows" ".\windows"
           Remove-Item -Recurse -Force ".win_tmp"
         shell: pwsh
-
       - name: 调整窗口标题与尺寸
         run: |
           $f = "windows\runner\main.cpp"
@@ -53,17 +55,20 @@ jobs:
           $c = $c -replace 'Size size\(1280, 720\)', 'Size size(1180, 820)'
           Set-Content -Path $f -Value $c -NoNewline -Encoding UTF8
         shell: pwsh
-
       - name: 拉取依赖
         run: flutter pub get
-
       - name: 静态检查
         # 只把 error 当失败；info/warning 只打印，避免风格类提示卡住出包
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
-
       - name: 构建 Release
         run: flutter build windows --release
-
+      - name: 读取版本号
+        id: ver
+        run: |
+          $line = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(.+)$' | Select-Object -First 1)
+          $v = $line.Matches[0].Groups[1].Value.Trim().Split('+')[0]
+          "value=$v" >> $env:GITHUB_OUTPUT
+        shell: pwsh
       - name: 整理绿色便携版目录
         # 注意：GitHub Actions 的 artifact 本身就会被打成一个 zip。
         # 所以这里绝对不能再 Compress-Archive，否则下载下来就是
@@ -78,12 +83,9 @@ jobs:
           if ($zip) { throw "产物目录中不应存在 zip：$($zip.FullName)" }
           Get-ChildItem dist\TtsReader | Select-Object Name, Length | Format-Table -AutoSize
         shell: pwsh
-
       - name: 上传产物
-        # path 用 dist/TtsReader/** ，artifact 的根目录直接就是 exe 与 dll，
-        # 下载得到 TtsReader-win10-x64.zip，解压一次即用，不再套娃。
         uses: actions/upload-artifact@v4
         with:
-          name: TtsReader-win10-x64
+          name: TtsReader-${{ steps.ver.outputs.value }}-win10-x64
           path: dist/TtsReader/**
           retention-days: 30
