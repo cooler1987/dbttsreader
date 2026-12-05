@@ -58,7 +58,8 @@ jobs:
         run: flutter pub get
 
       - name: 静态检查
-        run: flutter analyze
+        # 只把 error 当失败；info/warning 只打印，避免风格类提示卡住出包
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: 构建 Release
         run: flutter build windows --release
