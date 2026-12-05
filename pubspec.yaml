@@ -1,11 +1,9 @@
 name: tts_reader
 description: "Win10 绿色版 TTS 朗读器（多格式解析 / 多引擎合成 / 沉浸式阅读）"
 publish_to: 'none'
-version: 1.0.2+3
-
+version: 1.1.0+4
 environment:
   sdk: '>=3.3.0 <4.0.0'
-
 dependencies:
   flutter:
     sdk: flutter
@@ -20,11 +18,9 @@ dependencies:
   charset: ^2.0.1
   path: ^1.9.0
   scrollable_positioned_list: ^0.3.8
-
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
-
 flutter:
   uses-material-design: true
