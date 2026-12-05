@@ -7,7 +7,6 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
@@ -20,7 +19,7 @@ import 'parser.dart';
 // ────────────────────────────── 音频管道 ──────────────────────────────
 
 class AudioSink {
-  AudioSink(this.label);
+  AudioSink(this.label) : _id = '${label}_${_seq++}';
 
   final String label;
   AudioPlayer? _player;
@@ -33,7 +32,7 @@ class AudioSink {
 
   /// 每个 Sink 独占一个管道文件：正文 / 试听 / 弹窗试听互不覆盖
   static int _seq = 0;
-  final String _id = '${label}_${_seq++}';
+  final String _id;
   String get _pipePath => p.join(AppPaths.temp.path, 'pipe_$_id');
   String _ownFile = '';
 
@@ -392,12 +391,6 @@ class ReaderPlayer extends ChangeNotifier {
     final left = _sleepUntil!.difference(DateTime.now());
     if (left.isNegative) return '关闭';
     return '${left.inMinutes} 分 ${left.inSeconds % 60} 秒后暂停';
-  }
-
-  void _beginSession() {
-    _session++;
-    _epoch++;
-    _notify();
   }
 
   /// 变更书籍/引擎/音色时必须让旧的会话彻底退出，避免两条 _loop 争抢音频
@@ -846,9 +839,10 @@ class ReaderPlayer extends ChangeNotifier {
   }
 
   void _notify() {
-    if (_pendingError.isNotEmpty) {
-      _error = _pendingError;
-      _pendingError = '';
+    final pending = _pendingError;
+    if (pending != null && pending.isNotEmpty) {
+      _error = pending;
+      _pendingError = null;
     }
     super.notifyListeners();
   }
@@ -903,7 +897,7 @@ class ReaderController extends ChangeNotifier {
   late ReaderPlayer _player;
   ReaderPlayer get player => _player;
 
-  AppConfig config;
+  late AppConfig config;
   BookEntry? _active;
   TtsEngine? engine;
   ParsedBook? book;

@@ -125,6 +125,9 @@ abstract class TtsEngine {
 // ────────────────────────────── 微软官方引擎（免 Key） ──────────────────────────────
 
 class MicrosoftEngine implements TtsEngine {
+  @override
+  String get audioFormat => 'mp3';
+
   static const String authUrl = 'https://dev.microsofttranslator.com/apps/endpoint?api-version=1.0';
   static const String clientConstant =
       'oik6PdDdMnOXemTbwvMn9de/h9lFnfBaCWbGMMZqqoSaQaqUOqjVGm5NqsmjcBI1x+sS9ugjB55HEJWRiFXYFw==';
@@ -599,6 +602,9 @@ class TemplateRenderer {
 }
 
 class CustomEngine implements TtsEngine {
+  @override
+  String get audioFormat => 'mp3';
+
   final EngineConfig config;
 
   CustomEngine(this.config);

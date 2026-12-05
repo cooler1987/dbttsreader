@@ -665,7 +665,6 @@ class _XhtmlExtractor {
   final Map<String, int> anchors = {};
 
   int _headingLevel = 0;
-  bool _headingOpen = false;
   bool _lastWasHeading = false;
 
   _XhtmlExtractor(this.baseOffset);
@@ -714,11 +713,9 @@ class _XhtmlExtractor {
       _flush();
       _headingLevel = int.tryParse(headingMatch.group(1) ?? '2') ?? 2;
       _lastWasHeading = true;
-      _headingOpen = true;
       for (final child in node.children) {
         walk(child);
       }
-      _headingOpen = false;
       _flush();
       return;
     }
@@ -803,7 +800,7 @@ class _EpubParser {
     }
     if (opfPath == null) throw Exception('EPUB 缺少 OPF 文件（不是有效的 EPUB）');
     opfDir = p.url.dirname(opfPath);
-    final opfFile = archive.file(opfPath);
+    final opfFile = _archiveFile(archive, opfPath);
     if (opfFile == null) throw Exception('OPF 读取失败');
     final root = xml.XmlDocument.parse(decodeBytes(opfFile.content)).rootElement;
 
@@ -1036,12 +1033,19 @@ String _stripTags(String xhtml) {
   return s;
 }
 
+ArchiveFile? _archiveFile(Archive archive, String name) {
+  for (final f in archive.files) {
+    if (f.name == name) return f;
+  }
+  return null;
+}
+
 // ────────────────────────────── DOCX ──────────────────────────────
 
 class _DocxParser {
   ParsedBook parse(Uint8List bytes, SentenceRule rule, String id, String title, String fingerprint) {
     final archive = ZipDecoder().decodeBytes(bytes, verify: false);
-    final file = archive.file('word/document.xml');
+    final file = _archiveFile(archive, 'word/document.xml');
     if (file == null) throw Exception('DOCX 缺少 word/document.xml');
     final doc = xml.XmlDocument.parse(utf8.decode(file.content));
     final buf = StringBuffer();
