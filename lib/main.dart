@@ -3,6 +3,8 @@
 // ============================================================================
 
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
@@ -22,14 +24,70 @@ Future<void> main() async {
     AppLogger.error('Flutter 异常', details.exception, details.stack);
     FlutterError.presentError(details);
   };
-
-  runZonedGuarded(() async {
-    final config = await ConfigStore.instance.load();
-    AppLogger.setLevel(AppLogger.levelFromName(config.logLevel));
-    runApp(TtsReaderApp(controller: ReaderController()));
-  }, (error, stack) {
+  // 不用 runZonedGuarded 包住 ensureInitialized，避免 zone mismatch 警告
+  PlatformDispatcher.instance.onError = (error, stack) {
     AppLogger.error('未捕获异常', error, stack);
-  });
+    return true;
+  };
+
+  final lock = await InstanceLock.acquire();
+  if (lock == null) {
+    AppLogger.info('检测到已有实例在运行，本次退出');
+    runApp(const _SingleInstanceApp());
+    return;
+  }
+
+  final config = await ConfigStore.instance.load();
+  AppLogger.setLevel(AppLogger.levelFromName(config.logLevel));
+  runApp(TtsReaderApp(controller: ReaderController()));
+}
+
+/// 单实例互斥：双开共享 config.json 会 last-write-wins 互相覆盖进度
+class InstanceLock {
+  static Future<RandomAccessFile?> acquire() async {
+    try {
+      final f = File('${AppPaths.configDir.path}${Platform.pathSeparator}instance.lock');
+      final raf = await f.open(mode: FileMode.append);
+      try {
+        await raf.lock(FileLock.exclusive);
+        return raf;
+      } catch (_) {
+        await raf.close();
+        return null;
+      }
+    } catch (e) {
+      AppLogger.debug('单实例锁创建失败，继续启动', '$e');
+      return null;
+    }
+  }
+}
+
+class _SingleInstanceApp extends StatelessWidget {
+  const _SingleInstanceApp();
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.info_outline, size: 42),
+              const SizedBox(height: 12),
+              const Text('已有一个 TTS 朗读器在运行', style: TextStyle(fontSize: 16)),
+              const SizedBox(height: 6),
+              const Text('为避免两份配置互相覆盖阅读进度，请先关闭另一个窗口。',
+                  style: TextStyle(fontSize: 12.5, color: Colors.black54)),
+              const SizedBox(height: 16),
+              FilledButton(onPressed: () => exit(0), child: const Text('退出')),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class TtsReaderApp extends StatefulWidget {

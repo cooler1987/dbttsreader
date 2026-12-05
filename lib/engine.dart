@@ -469,7 +469,9 @@ class FishEngine implements TtsEngine {
   Future<EngineTestResult> test() async {
     final watch = Stopwatch()..start();
     try {
-      final data = await synthesize(text: '连通性测试', voice: defaultFishVoiceId, speed: 1.0);
+      // 必须测用户实际配置的 reference_id，官方示例音色能通不代表你的克隆音色可用
+      final testVoice = config.voice.trim().isEmpty ? defaultFishVoiceId : config.voice.trim();
+      final data = await synthesize(text: '连通性测试', voice: testVoice, speed: 1.0);
       watch.stop();
       return EngineTestResult(
         engineName: name,
@@ -559,12 +561,19 @@ class EngineTemplates {
 }
 
 class TemplateRenderer {
+  static final RegExp _slot = RegExp(r'{{(\w+)}}');
+
+  /// 单遍替换：正文里就算出现 {{voice}} 字面量也不会被二次替换
   static String render(String template, Map<String, String> vars) {
-    var out = template;
-    for (final entry in vars.entries) {
-      out = out.replaceAll('{{${entry.key}}}', entry.value);
-    }
-    return out;
+    return template.replaceAllMapped(_slot, (m) {
+      final key = m.group(1)!;
+      return vars.containsKey(key) ? vars[key]! : m.group(0)!;
+    });
+  }
+
+  /// 请求头语境：API Key 不需要 JSON 转义
+  static Map<String, String> headerVars(Map<String, String> vars, String apiKey) {
+    return {...vars, 'api_key': apiKey};
   }
 
   /// 供 JSON 字符串内部使用的转义
@@ -638,10 +647,11 @@ class CustomEngine implements TtsEngine {
     final watch = Stopwatch()..start();
     final url = TemplateRenderer.render(req.url.trim(), vars);
     final headers = <String, String>{};
+    final headerVars = TemplateRenderer.headerVars(vars, config.fishKey);
     for (final h in req.headers) {
-      final k = TemplateRenderer.render(h.name, vars).trim();
+      final k = TemplateRenderer.render(h.name, headerVars).trim();
       if (k.isEmpty) continue;
-      headers[k] = TemplateRenderer.render(h.value, vars);
+      headers[k] = TemplateRenderer.render(h.value, headerVars);
     }
     final body = req.bodyMode == BodyMode.none ? '' : TemplateRenderer.render(req.body, vars);
     final uri = Uri.parse(url);
@@ -681,9 +691,12 @@ class CustomEngine implements TtsEngine {
         final field = asString(_dig(json, req.fieldPath));
         if (field.isEmpty) throw Exception('响应中找不到音频 URL（字段 ${req.fieldPath}）');
         // 音频地址通常不是同一台服务器：不能把 Authorization / api_key 带过去
-        final audioRes = await http
-            .get(Uri.parse(field), headers: const {'Accept': 'audio/*'})
-            .timeout(timeout);
+        // 音频 CDN 也必须走同一套代理路由：国内直连境外 CDN 常常超时
+        final audioClient = await HttpClientFactory.create(config.route, timeout: timeout);
+        final audioRes = await audioClient.get(
+          Uri.parse(field),
+          headers: const {'Accept': 'audio/*'},
+        ).timeout(timeout);
         if (audioRes.statusCode != 200) throw Exception('音频下载失败 HTTP ${audioRes.statusCode}');
         audio = audioRes.bodyBytes;
         break;

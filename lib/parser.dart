@@ -5,6 +5,7 @@
 // ============================================================================
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -120,6 +121,12 @@ class ParsedBook {
   int get totalChars => fullText.length;
   int get paragraphCount => paragraphStarts.length;
 
+  /// 章节标题所在段落下标，构建正文时 O(1) 判断，不用每个段落扫两遍 chapters
+  late final Set<int> titleParagraphs = {
+    for (final c in chapters)
+      if (c.start >= 0) c.start,
+  };
+
   int sentenceIndexAt(int offset) {
     if (sentences.isEmpty) return 0;
     var lo = 0;
@@ -150,11 +157,20 @@ class ParsedBook {
   int chapterIndexAt(int offset) {
     if (chapters.isEmpty) return -1;
     final para = _paragraphIndexAtOffset(offset);
+    // 按 start 二分，千章书也不会每句扫一遍
+    var lo = 0;
+    var hi = chapters.length - 1;
     var best = -1;
-    for (var i = 0; i < chapters.length; i++) {
-      if (chapters[i].start <= para) best = i;
-      if (para >= chapters[i].start && para < chapters[i].end) return i;
+    while (lo <= hi) {
+      final mid = (lo + hi) >> 1;
+      if (chapters[mid].start <= para) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
+    if (best >= 0 && para < chapters[best].end) return best;
     return best;
   }
 
@@ -412,7 +428,8 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
   while (i < text.length) {
     final ch = text[i];
     if (_isWhitespace(ch)) {
-      if (start >= 0) {
+      // 普通空格不能断句，否则英文会按单词切；只有换行才是段落边界
+      if (start >= 0 && (ch == '\n' || ch == '\r')) {
         emit(start, i);
         start = -1;
       }
@@ -422,6 +439,15 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
     if (start < 0) start = i;
 
     if (terminators.contains(ch)) {
+      if (ch == '.') {
+        final prev = i > start ? text[i - 1] : '';
+        final next = i + 1 < text.length ? text[i + 1] : '';
+        // 小数点 / 版本号 / 缩写 / 单个大写首字母缩写：不在这里断
+        if ((_isDigit(prev) && _isDigit(next)) || _isAbbreviation(text, start, i)) {
+          i++;
+          continue;
+        }
+      }
       var e = i + 1;
       while (e < text.length &&
           (terminators.contains(text[e]) || closers.contains(text[e]) || text[e] == '"' || text[e] == '\'')) {
@@ -460,6 +486,34 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
   }
   if (start >= 0) emit(start, text.length);
   return out;
+}
+
+bool _isDigit(String ch) {
+  if (ch.isEmpty) return false;
+  final c = ch.codeUnitAt(0);
+  return c >= 0x30 && c <= 0x39;
+}
+
+const _abbrev = {
+  'mr', 'mrs', 'ms', 'dr', 'prof', 'st', 'vs', 'etc', 'eg', 'ie', 'no', 'fig',
+  'approx', 'inc', 'ltd', 'co', 'jr', 'sr', 'phd', 'dept', 'univ', 'jan', 'feb',
+  'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
+};
+
+/// 判断 "." 前是否是缩写 / 首字母缩写（如 Dr. / U.S. / J.）
+bool _isAbbreviation(String text, int start, int dot) {
+  var a = dot;
+  while (a > start && (text[a - 1].contains(RegExp(r'[A-Za-z.]'))) ) {
+    a--;
+  }
+  final word = text.substring(a, dot).replaceAll('.', '').toLowerCase();
+  if (word.isEmpty) return false;
+  if (_abbrev.contains(word)) return true;
+  // 单个大写字母（人名首字母）或全大写缩写（U.S / A.B）
+  final raw = text.substring(a, dot);
+  if (raw.length <= 1 && raw.toUpperCase() == raw) return true;
+  if (RegExp(r'^([A-Za-z]\.)+[A-Za-z]?$').hasMatch(raw)) return true;
+  return false;
 }
 
 bool _isWhitespace(String ch) {
@@ -997,12 +1051,13 @@ class _EpubParser {
     }
     if (tocNav == null) return;
     final dir = p.url.dirname(path);
-    for (final listChild in tocNav.children) {
-      if (listChild is xml.XmlElement && _walkNav(listChild, dir, 1)) break;
+    for (final child in tocNav.children) {
+      if (child is xml.XmlElement) _walkNav(child, dir, 1);
     }
   }
 
-  bool _walkNav(xml.XmlElement element, String dir, int level) {
+  /// 按真实嵌套深度给层级：<nav><ol><li><a>…<ol><li><a>
+  void _walkNav(xml.XmlElement element, String dir, int level) {
     final tag = element.name.local.toLowerCase();
     if (tag == 'a') {
       final href = element.getAttribute('href');
@@ -1012,14 +1067,20 @@ class _EpubParser {
         final full = href.contains('#') ? '$resolved#${href.split('#').last}' : resolved;
         toc.add(_TocEntry(title, full, level.clamp(1, 3).toInt()));
       }
-      return false;
+      return;
     }
-    for (final child in element.children) {
-      if (child is xml.XmlElement) {
-        if (_walkNav(child, dir, level)) return true;
+    if (tag == 'ul' || tag == 'ol') {
+      for (final child in element.children) {
+        if (child is xml.XmlElement) _walkNav(child, dir, level);
       }
+      return;
     }
-    return false;
+    // li / div / nav 等容器：往里走，遇到列表再整体 +1
+    for (final child in element.children) {
+      if (child is! xml.XmlElement) continue;
+      final childTag = child.name.local.toLowerCase();
+      _walkNav(child, dir, (childTag == 'ul' || childTag == 'ol') ? level + 1 : level);
+    }
   }
 
   void _parseNcx(String path) {
@@ -1028,19 +1089,43 @@ class _EpubParser {
     try {
       final doc = xml.XmlDocument.parse(decodeBytes(file.content));
       final dir = p.url.dirname(path);
-      for (final nav in doc.findAllElements('navPoint')) {
-        final texts = nav.findElements('text');
-        final contents = nav.findElements('content');
-        if (texts.isEmpty || contents.isEmpty) continue;
-        final label = texts.first.innerText.trim();
-        final src = contents.first.getAttribute('src');
-        if (label.isEmpty || src == null) continue;
-        final resolved = _resolve(dir, src);
-        final full = src.contains('#') ? '$resolved#${src.split('#').last}' : resolved;
-        toc.add(_TocEntry(label, full, 2));
+      final map = doc.findAllElements('navMap').isEmpty
+          ? null
+          : doc.findAllElements('navMap').first;
+      if (map == null) return;
+      for (final child in map.children) {
+        if (child is xml.XmlElement && child.name.local.toLowerCase() == 'navpoint') {
+          _walkNcx(child, dir, 1);
+        }
       }
     } catch (e) {
       AppLogger.debug('NCX 解析失败', '$e');
+    }
+  }
+
+  /// NCX 按 navPoint 嵌套真实递归，不再 findAllElements 拍平
+  void _walkNcx(xml.XmlElement navPoint, String dir, int level) {
+    final label = navPoint.children
+        .whereType<xml.XmlElement>()
+        .where((e) => e.name.local.toLowerCase() == 'navlabel')
+        .expand((e) => e.children.whereType<xml.XmlElement>())
+        .where((e) => e.name.local.toLowerCase() == 'text')
+        .map((e) => e.innerText.trim())
+        .firstWhere((e) => e.isNotEmpty, orElse: () => '');
+    final src = navPoint.children
+        .whereType<xml.XmlElement>()
+        .where((e) => e.name.local.toLowerCase() == 'content')
+        .map((e) => e.getAttribute('src'))
+        .firstWhere((e) => e != null && e.isNotEmpty, orElse: () => null);
+    if (label.isNotEmpty && src != null) {
+      final resolved = _resolve(dir, src);
+      final full = src.contains('#') ? '$resolved#${src.split('#').last}' : resolved;
+      toc.add(_TocEntry(label, full, level.clamp(1, 3).toInt()));
+    }
+    for (final child in navPoint.children) {
+      if (child is xml.XmlElement && child.name.local.toLowerCase() == 'navpoint') {
+        _walkNcx(child, dir, level + 1);
+      }
     }
   }
 }
@@ -1149,156 +1234,55 @@ class _DocxParser {
 // ────────────────────────────── 缓存 ──────────────────────────────
 
 class BookCache {
+  /// schema 只用于兼容旧缓存文件（现在不再落盘）
   static const int schema = 2;
-  static const int maxBooks = 6;
-  static const int maxTotalBytes = 120 * 1024 * 1024;
+  static const int maxBooks = 2;
 
-  static File fileOf(String id) => File(p.join(AppPaths.cacheBooks.path, '$id.json'));
+  /// 只缓存「已解析对象」的引用，不再把整本书复制到 cache/books。
+  /// 这样打开书不会产生第二份磁盘副本，切换回来也无需重新解析。
+  static final LinkedHashMap<String, _MemEntry> _mem = LinkedHashMap<String, _MemEntry>();
 
-  static List<Map<String, dynamic>> readIndex() {
-    try {
-      final f = AppPaths.cacheIndex;
-      if (!f.existsSync()) return <Map<String, dynamic>>[];
-      return asList(jsonDecode(f.readAsStringSync())).map((e) => asMap(e)).toList();
-    } catch (_) {
-      return <Map<String, dynamic>>[];
-    }
-  }
-
-  static int totalBytes() {
-    try {
-      var total = 0;
-      for (final f in AppPaths.cacheBooks.listSync().whereType<File>()) {
-        if (f.path.endsWith('.json')) total += f.lengthSync();
-      }
-      return total;
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  /// 版本 + 断句规则 + 文件指纹三者一致才算有效缓存
   static bool isFresh(String id, String ruleSign, String fingerprint) {
-    try {
-      final f = fileOf(id);
-      if (!f.existsSync()) return false;
-      final raf = f.openSync(mode: FileMode.read);
-      try {
-        final head = raf.readSync(math.min(8192, f.lengthSync()));
-        final text = utf8.decode(head, allowMalformed: true);
-        if (!text.contains('"v":$schema')) return false;
-        if (!text.contains('"sign":"${_esc(ruleSign)}"')) return false;
-        if (fingerprint.isNotEmpty && !text.contains('"fingerprint":"$fingerprint"')) return false;
-        return true;
-      } finally {
-        raf.closeSync();
-      }
-    } catch (_) {
-      return false;
-    }
+    final e = _mem[id];
+    if (e == null) return false;
+    if (e.ruleSign != ruleSign) return false;
+    if (fingerprint.isNotEmpty && e.fingerprint != fingerprint) return false;
+    return true;
   }
 
-  static String _esc(String s) => s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-
-  static Future<ParsedBook?> load(String id) async {
-    final f = fileOf(id);
-    if (!f.existsSync()) return null;
-    try {
-      return await Isolate.run(() {
-        final text = f.readAsStringSync();
-        return ParsedBook.fromCacheJson(jsonDecode(text));
-      });
-    } catch (e) {
-      AppLogger.debug('缓存读取失败，删除后重新解析', '$id :: $e');
-      try {
-        f.deleteSync();
-      } catch (_) {}
-      return null;
-    }
-  }
+  static Future<ParsedBook?> load(String id) async => _mem[id]?.book;
 
   static Future<void> save(ParsedBook book) async {
-    try {
-      final target = fileOf(book.id);
-      await Isolate.run(() {
-        final json = jsonEncode(book.toCacheJson());
-        target.writeAsStringSync(json, flush: true);
-      });
-      _writeIndex(book, target);
-      _evict();
-    } catch (e) {
-      AppLogger.debug('缓存写入失败', '$e');
+    _mem.remove(book.id);
+    _mem[book.id] = _MemEntry(book, book.ruleSign, book.fingerprint);
+    while (_mem.length > maxBooks) {
+      _mem.remove(_mem.keys.first);
     }
-  }
-
-  static void _writeIndex(ParsedBook book, File target) {
-    try {
-      final index = readIndex();
-      index.removeWhere((e) => asString(e['id']) == book.id);
-      index.add({
-        'id': book.id,
-        'title': book.title,
-        'format': book.format,
-        'path': book.path,
-        'bytes': target.lengthSync(),
-        'chars': book.totalChars,
-        'savedAt': DateTime.now().toIso8601String(),
-      });
-      AppPaths.cacheIndex.writeAsStringSync(jsonEncode(index), flush: true);
-    } catch (_) {}
   }
 
   static void touch(String id) {
-    try {
-      final index = readIndex();
-      for (final item in index) {
-        if (asString(item['id']) == id) item['savedAt'] = DateTime.now().toIso8601String();
-      }
-      AppPaths.cacheIndex.writeAsStringSync(jsonEncode(index), flush: true);
-    } catch (_) {}
+    final e = _mem.remove(id);
+    if (e != null) _mem[id] = e;
   }
 
-  static void _evict() {
-    try {
-      final index = readIndex();
-      index.sort((a, b) => asString(a['savedAt']).compareTo(asString(b['savedAt'])));
-      var total = totalBytes();
-      while ((index.length > maxBooks || total > maxTotalBytes) && index.isNotEmpty) {
-        final victim = index.removeAt(0);
-        final f = fileOf(asString(victim['id']));
-        try {
-          if (f.existsSync()) {
-            total -= f.lengthSync();
-            f.deleteSync();
-          }
-        } catch (_) {}
-      }
-      AppPaths.cacheIndex.writeAsStringSync(jsonEncode(index), flush: true);
-    } catch (_) {}
+  static List<Map<String, dynamic>> readIndex() => const <Map<String, dynamic>>[];
+
+  static int totalBytes() => 0;
+
+  static int clearMemory() {
+    final n = _mem.length;
+    _mem.clear();
+    return n;
   }
 
-  static int clear() {
-    var removed = 0;
-    try {
-      for (final f in AppPaths.cacheBooks.listSync().whereType<File>()) {
-        if (f.path.endsWith('.json')) {
-          try {
-            f.deleteSync();
-            removed++;
-          } catch (_) {}
-        }
-      }
-      final idx = AppPaths.cacheIndex;
-      if (idx.existsSync()) {
-        try {
-          idx.deleteSync();
-        } catch (_) {}
-      }
-    } catch (e) {
-      AppLogger.error('清理缓存失败', e);
-    }
-    return removed;
-  }
+  static int clear() => clearMemory();
+}
+
+class _MemEntry {
+  final ParsedBook book;
+  final String ruleSign;
+  final String fingerprint;
+  _MemEntry(this.book, this.ruleSign, this.fingerprint);
 }
 
 // ────────────────────────────── 解析入口 ──────────────────────────────
@@ -1320,7 +1304,22 @@ class BookParser {
     }
 
     final title = _titleOf(path);
-    final book = await Isolate.run(() => _parseFileSync(path, rule, fingerprint, id, title));
+    // 子 isolate 的日志带回主线程，EPUB 兜底是否触发一眼可见
+    final result = await Isolate.run(() {
+      final logs = <String>[];
+      AppLogger.capture = logs.add;
+      try {
+        final book = _parseFileSync(path, rule, fingerprint, id, title);
+        return (book, logs);
+      } finally {
+        AppLogger.capture = null;
+      }
+    });
+    for (final line in result.$2) {
+      AppLogger.debug('解析 isolate', line);
+    }
+    final book = result.$1;
+    // 只在内存里留引用，绝不复制成第二份文件
     await BookCache.save(book);
     return book;
   }

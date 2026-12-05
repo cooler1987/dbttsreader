@@ -4,6 +4,7 @@
 // ============================================================================
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -29,6 +30,11 @@ class AppPaths {
   static File get configFile => File(p.join(configDir.path, 'config.json'));
   static File get cacheIndex => File(p.join(cache.path, 'index.json'));
 
+  /// 每个进程独占临时子目录：双开时不会互删对方正在播的音频
+  static Directory get runTemp =>
+      Directory(p.join(temp.path, 'run_${pid}'));
+
+
   /// 绿色版策略：所有数据放在 exe 同级 tts_data 目录；若不可写则退回 LOCALAPPDATA。
   static Future<void> init() async {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
@@ -44,20 +50,54 @@ class AppPaths {
     for (final d in [logs, cache, cacheBooks, configDir, temp]) {
       if (!d.existsSync()) d.createSync(recursive: true);
     }
+    try {
+      if (!runTemp.existsSync()) runTemp.createSync(recursive: true);
+    } catch (_) {}
     _sweepTemp();
+    _clearLegacyBookCache();
   }
 
-  /// 上次异常退出可能遗留的音频管道文件
+  /// 清理上次异常退出遗留的音频 / 导出临时文件。
+  /// 只动「别的进程且超过 6 小时」的子目录，当前进程目录不扫；
+  /// 旧版本留下的无扩展名管道文件直接删。
   static void _sweepTemp() {
     try {
-      for (final f in temp.listSync().whereType<File>()) {
-        final name = p.basename(f.path);
-        if (name.endsWith('.mp3') || name.startsWith('single_play_buffer') || name.startsWith('buf_')) {
-          try {
-            f.deleteSync();
-          } catch (_) {}
+      for (final e in temp.listSync()) {
+        if (e is File) {
+          final name = p.basename(e.path);
+          if (name.startsWith('pipe_') ||
+              name.startsWith('buf_') ||
+              name.startsWith('single_play_buffer') ||
+              name.endsWith('.mp3')) {
+            try {
+              e.deleteSync();
+            } catch (_) {}
+          }
+          continue;
         }
+        if (e is! Directory) continue;
+        final name = p.basename(e.path);
+        if (!name.startsWith('run_') && !name.startsWith('export_')) continue;
+        if (e.path == runTemp.path) continue;
+        try {
+          final age = DateTime.now().difference(e.statSync().modified);
+          if (age.inHours >= 6) e.deleteSync(recursive: true);
+        } catch (_) {}
       }
+    } catch (_) {}
+  }
+
+  /// 旧版把整本书复制进 cache/books，占双份空间；启动时清掉，之后只用内存缓存
+  static void _clearLegacyBookCache() {
+    try {
+      if (!cacheBooks.existsSync()) return;
+      for (final f in cacheBooks.listSync().whereType<File>()) {
+        try {
+          f.deleteSync();
+        } catch (_) {}
+      }
+      final idx = cacheIndex;
+      if (idx.existsSync()) idx.deleteSync();
     } catch (_) {}
   }
 
@@ -98,11 +138,14 @@ class AppLogger {
   /// 界面用 ValueListenableBuilder 刷新；内部做了节流，避免每写一行就重建 UI
   static final ValueNotifier<int> revision = ValueNotifier<int>(0);
 
-  static final List<LogLine> _ring = <LogLine>[];
+  static final ListQueue<LogLine> _ring = ListQueue<LogLine>();
   static final List<String> _pending = <String>[];
   static IOSink? _sink;
   static File? _file;
   static bool _ready = false;
+
+  /// 子 isolate 里无法写主日志：调用方临时挂一个采集器，把日志带回主线程
+  static void Function(String line)? capture;
 
   static const int _maxRing = 1200;
   static const int _rotateBytes = 4 * 1024 * 1024;
@@ -125,10 +168,31 @@ class AppLogger {
         _pending.clear();
       }
       unawaited(_sink!.flush());
+      _pruneOldLogs();
       _startFlushTimer();
     } catch (_) {
       _ready = false;
     }
+  }
+
+  /// 只保留最近 7 天日志，避免常年累月无限增长
+  static void _pruneOldLogs() {
+    try {
+      final now = DateTime.now();
+      for (final f in AppPaths.logs.listSync().whereType<File>()) {
+        final name = p.basename(f.path);
+        final m = RegExp(r'app_(\d{8})\.log').firstMatch(name);
+        if (m == null) continue;
+        final ds = m.group(1)!;
+        final d = DateTime.tryParse('${ds.substring(0, 4)}-${ds.substring(4, 6)}-${ds.substring(6, 8)}');
+        if (d == null) continue;
+        if (now.difference(d).inDays > 7) {
+          try {
+            f.deleteSync();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   static void _startFlushTimer() {
@@ -151,10 +215,11 @@ class AppLogger {
 
   /// 退出前调用：确保最后一批日志落盘
   static Future<void> flushNow() async {
-    _flushTimer?.cancel();
     try {
       await _sink?.flush();
     } catch (_) {}
+    // 注意：不能被外部每 10s 的兜底调用把内部节流定时器永久取消
+    if (_ready) _startFlushTimer();
   }
 
   static Future<void> shutdown() async {
@@ -209,9 +274,14 @@ class AppLogger {
 
   static void _emit(String lv, String message, [String? detail]) {
     final msg = detail == null || detail.isEmpty ? message : '$message | $detail';
+    final cap = capture;
+    if (cap != null) {
+      cap('[$lv] $msg');
+      return;
+    }
     final line = LogLine(DateTime.now(), lv, msg);
-    _ring.add(line);
-    if (_ring.length > _maxRing) _ring.removeAt(0);
+    _ring.addLast(line);
+    if (_ring.length > _maxRing) _ring.removeFirst();
     _signalRevision();
 
     final lvIndex = (lv == 'E' ? 0 : (lv == 'I' ? 1 : 2));
@@ -248,7 +318,7 @@ class AppLogger {
 
   static List<LogLine> tail(int count) {
     if (count >= _ring.length) return List<LogLine>.from(_ring);
-    return _ring.sublist(_ring.length - count);
+    return _ring.skip(_ring.length - count).toList();
   }
 
   static List<LogLine> get all => List<LogLine>.from(_ring);
@@ -589,15 +659,6 @@ class HttpClientFactory {
     NetworkRoute route, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
-    final key = '${route.key}|${timeout.inSeconds}';
-    final cached = _cache[key];
-    if (cached != null) return cached;
-
-    final io = HttpClient()
-      ..connectionTimeout = timeout
-      ..idleTimeout = const Duration(seconds: 60)
-      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TtsReader/1.0';
-
     String? proxy;
     switch (route.mode) {
       case RouteMode.direct:
@@ -610,15 +671,51 @@ class HttpClientFactory {
         proxy = '${route.host.trim()}:${route.port}';
         break;
     }
-    if (proxy != null && proxy.contains(':') && proxy.isNotEmpty) {
-      final v = proxy;
-      io.findProxy = (uri) => 'PROXY $v';
+
+    // 系统代理是动态的：把解析结果写进 key，Clash 开关后自然换新连接池，
+    // 不需要用户手动重存引擎
+    final proxyKey = (proxy != null && proxy.contains(':')) ? proxy : '-';
+    final key = '${route.key}|${timeout.inSeconds}|$proxyKey';
+    final cached = _cache[key];
+    if (cached != null) return cached;
+
+    final io = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = const Duration(seconds: 60)
+      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TtsReader/1.0';
+
+    if (proxyKey != '-') {
+      final v = proxyKey;
+      // 本地中转引擎 / 局域网服务必须直连，否则会被送去远程代理再绕回来
+      io.findProxy = (uri) {
+        if (_isLoopbackOrPrivate(uri.host)) return 'DIRECT';
+        return 'PROXY $v';
+      };
     } else {
       io.findProxy = (uri) => 'DIRECT';
     }
     final client = IOClient(io);
     _cache[key] = client;
     return client;
+  }
+
+  /// 本机 / 内网地址不走代理
+  static bool _isLoopbackOrPrivate(String host) {
+    final h = host.toLowerCase();
+    if (h == 'localhost' || h == '::1' || h == '[::1]') return true;
+    final ip = InternetAddress.tryParse(h);
+    if (ip == null) return false;
+    if (ip.isLoopback) return true;
+    if (ip.type == InternetAddressType.IPv4) {
+      final raw = h.split('.').map(int.tryParse).whereType<int>().toList();
+      if (raw.length != 4) return false;
+      final a = raw[0], b = raw[1];
+      if (a == 10) return true;
+      if (a == 172 && b >= 16 && b <= 31) return true;
+      if (a == 192 && b == 168) return true;
+      if (a == 169 && b == 254) return true;
+    }
+    return false;
   }
 
   /// 路由或代理配置变化后调用，丢弃旧连接
@@ -631,6 +728,7 @@ class HttpClientFactory {
       }
       _cache.clear();
       ProxyResolver._cached = null;
+      ProxyResolver._cachedAt = DateTime.fromMillisecondsSinceEpoch(0);
       return;
     }
     final prefix = '${route.key}|';
@@ -662,7 +760,8 @@ class BookFingerprint {
         final tailOffset = math.max(0, size - 4096);
         raf.setPositionSync(tailOffset);
         final tail = raf.readSync(math.min(4096, size));
-        return md5Hex('file|$size|${md5.convert(head)}|${md5.convert(tail)}');
+        final mtime = File(path).lastModifiedSync().millisecondsSinceEpoch;
+        return md5Hex('file|$size|$mtime|${md5.convert(head)}|${md5.convert(tail)}');
       } finally {
         raf.closeSync();
       }
@@ -917,7 +1016,7 @@ class SentenceRule {
   bool mergeShort;
 
   SentenceRule({
-    this.terminators = '。！？!?；;…',
+    this.terminators = '。！？!?；;….',
     this.closers = '”’」』）)】》"\'',
     this.minLen = 6,
     this.maxLen = 140,
@@ -927,7 +1026,7 @@ class SentenceRule {
   factory SentenceRule.fromJson(dynamic raw) {
     final m = asMap(raw);
     return SentenceRule(
-      terminators: asString(m['terminators'], '。！？!?；;…'),
+      terminators: asString(m['terminators'], '。！？!?；;….'),
       closers: asString(m['closers'], '”’」』）)】》"\' '),
       minLen: asInt(m['minLen'], 6).clamp(2, 60).toInt(),
       maxLen: asInt(m['maxLen'], 140).clamp(20, 600).toInt(),
@@ -1069,6 +1168,10 @@ class AppConfig {
   bool autoCenter = true;
   bool autoInvertText = true;
   bool keepSidebarDocked = true;
+
+  /// 音频码率（kbps）：64 省流量/省配额，128 音质更好
+  int bitrate = 64;
+
   double fontSize = 17;
   double lineHeight = 1.75;
 
@@ -1083,7 +1186,6 @@ class AppConfig {
   Map<String, int> positions = <String, int>{};
 
   String lastBookId = '';
-  String sentenceCacheSign = '';
   String logLevel = 'all';
 
   AppConfig() {
@@ -1121,7 +1223,8 @@ class AppConfig {
   factory AppConfig.fromJson(dynamic raw) {
     final m = asMap(raw);
     final cfg = AppConfig();
-    cfg.version = asInt(m['version'], 5);
+    final oldVersion = asInt(m['version'], 5);
+    cfg.version = 6;
     final engines = asList(m['engines']).map((e) => EngineConfig.fromJson(e)).toList();
     if (engines.isNotEmpty) cfg.engines = engines;
     cfg.activeEngineId = asString(m['activeEngineId'], cfg.engines.first.id);
@@ -1135,6 +1238,11 @@ class AppConfig {
     cfg.autoCenter = asBool(m['autoCenter'], true);
     cfg.autoInvertText = asBool(m['autoInvertText'], true);
     cfg.keepSidebarDocked = asBool(m['keepSidebarDocked'], true);
+    cfg.bitrate = asInt(m['bitrate'], 64) == 128 ? 128 : 64;
+    // 音质是全局设置，旧配置里引擎各自的码率统一跟随全局
+    for (final e in cfg.engines) {
+      e.bitrate = cfg.bitrate;
+    }
     cfg.fontSize = asDouble(m['fontSize'], 17).clamp(12, 32).toDouble();
     cfg.lineHeight = asDouble(m['lineHeight'], 1.75).clamp(1.2, 2.6).toDouble();
     cfg.bgColor = m.containsKey('bgColor') ? asInt(m['bgColor'], 0xFFF6F1E7) : 0xFFF6F1E7;
@@ -1143,13 +1251,16 @@ class AppConfig {
         ? asInt(m['highlightColor'], 0xFFFFD54F)
         : 0xFFFFD54F;
     cfg.rule = SentenceRule.fromJson(m['rule']);
+    // v5 及更早的默认规则没有英文句号，这里补上；缩写/小数在断句器里已单独放行
+    if (oldVersion < 6 && !cfg.rule.terminators.contains('.')) {
+      cfg.rule.terminators = '${cfg.rule.terminators}.';
+    }
 
     cfg.shelf = asList(m['shelf']).map((e) => BookEntry.fromJson(e)).toList();
     cfg.bookmarks = asList(m['bookmarks']).map((e) => Bookmark.fromJson(e)).toList();
     final posRaw = asMap(m['positions']);
     cfg.positions = posRaw.map((k, v) => MapEntry(k, asInt(v)));
     cfg.lastBookId = asString(m['lastBookId']);
-    cfg.sentenceCacheSign = asString(m['sentenceCacheSign']);
     cfg.logLevel = asString(m['logLevel'], 'all');
     final hasVoices = m.containsKey('voices');
     cfg.voices = asList(m['voices']).map((e) => VoiceEntry.fromJson(e)).toList();
@@ -1170,6 +1281,7 @@ class AppConfig {
         'autoCenter': autoCenter,
         'autoInvertText': autoInvertText,
         'keepSidebarDocked': keepSidebarDocked,
+        'bitrate': bitrate,
         'fontSize': fontSize,
         'lineHeight': lineHeight,
         'bgColor': bgColor,
@@ -1180,7 +1292,6 @@ class AppConfig {
         'bookmarks': bookmarks.map((e) => e.toJson()).toList(),
         'positions': positions,
         'lastBookId': lastBookId,
-        'sentenceCacheSign': sentenceCacheSign,
         'logLevel': logLevel,
       };
 }
@@ -1197,6 +1308,7 @@ class ConfigStore {
 
   bool _saving = false;
   bool _dirty = false;
+  String? _lastWritten;
 
   Future<AppConfig> load() async {
     try {
@@ -1256,12 +1368,12 @@ class ConfigStore {
   Future<void> _writeOnce() async {
     try {
       final f = AppPaths.configFile;
+      final json = const JsonEncoder.withIndent('  ').convert(config.toJson());
+      // 没有变化就不写盘：10s 兜底定时器不再无条件重写整份配置
+      if (json == _lastWritten && f.existsSync()) return;
       if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
       final tmp = File('${f.path}.tmp');
-      await tmp.writeAsString(
-        const JsonEncoder.withIndent('  ').convert(config.toJson()),
-        flush: true,
-      );
+      await tmp.writeAsString(json, flush: true);
       final bak = File('${f.path}.bak');
       if (bak.existsSync()) {
         try {
@@ -1274,6 +1386,7 @@ class ConfigStore {
         } catch (_) {}
       }
       await tmp.rename(f.path);
+      _lastWritten = json;
       if (bak.existsSync()) {
         try {
           bak.deleteSync();
