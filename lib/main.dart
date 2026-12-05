@@ -5,7 +5,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'core.dart';
 import 'player.dart';
@@ -42,35 +41,40 @@ class TtsReaderApp extends StatefulWidget {
 }
 
 class _TtsReaderAppState extends State<TtsReaderApp> with WidgetsBindingObserver {
+  Timer? _flushTimer;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 兜底：Windows 关闭窗口不一定会走生命周期回调，定时把位置/配置/日志刷下去
+    _flushTimer = Timer.periodic(const Duration(seconds: 10), (_) => _flush());
   }
 
   @override
   void dispose() {
+    _flushTimer?.cancel();
+    _flush();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
-      // 切到后台/失焦时先把断点与配置刷下去，进程被杀也不丢
+  void _flush() {
+    try {
       widget.controller.flushPosition();
-    }
+      AppLogger.flushNow();
+    } catch (_) {}
   }
 
   @override
-  Future<AppExitResponse> didRequestAppExit() async {
-    try {
-      widget.controller.flushPosition();
-      await ConfigStore.instance.saveNow();
-      await AppLogger.flushNow();
-      await AppLogger.shutdown();
-    } catch (_) {}
-    return AppExitResponse.exit;
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 失焦、隐藏、后台、即将退出时都先落盘，进程被杀也不丢断点
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _flush();
+    }
   }
 
   @override
