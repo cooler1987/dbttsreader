@@ -1,10 +1,13 @@
 // ============================================================================
-// player.dart —— 播控层：代际隔离播放循环 / 预读去重 / 双缓冲降级 / 批量导出
+// player.dart —— 播放控制：音频管道（内存直出 + 文件降级）+ 起播竞态收敛
+// 缓存 LRU、全局并发闸门、预读、MP3 分段拼接导出、搜索定位
 // ============================================================================
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
@@ -14,192 +17,153 @@ import 'core.dart';
 import 'engine.dart';
 import 'parser.dart';
 
-// ────────────────────────────── 音频出口 ──────────────────────────────
+// ────────────────────────────── 音频管道 ──────────────────────────────
 
 class AudioSink {
-  final AudioPlayer _player = AudioPlayer();
-  bool _initialized = false;
-  bool _loggedMemory = false;
+  AudioSink(this.label);
 
-  /// 播放代际：每次起播/停止自增，旧事件的迟到回调一律丢弃
-  int _gen = 0;
-  PlayerState _state = PlayerState.stopped;
-  bool _started = false;
-  Completer<void>? _done;
-  File? _pipeFile;
-
+  final String label;
+  AudioPlayer? _player;
   StreamSubscription<PlayerState>? _stateSub;
-  StreamSubscription<void>? _completeSub;
+  bool _initialized = false;
+  bool _started = false;
+  bool _useFileFallback = false;
+  PlayerState _state = PlayerState.stopped;
+  int _gen = 0;
+
+  /// 每个 Sink 独占一个管道文件：正文 / 试听 / 弹窗试听互不覆盖
+  static int _seq = 0;
+  final String _id = '${label}_${_seq++}';
+  String get _pipePath => p.join(AppPaths.temp.path, 'pipe_$_id');
+  String _ownFile = '';
+
+  bool get started => _started;
+  bool get usingFallback => _useFileFallback;
 
   Future<void> _ensureInit() async {
     if (_initialized) return;
     _initialized = true;
+    final player = AudioPlayer(playerId: 'tts_${label}_${_seq++}');
+    _player = player;
+    _stateSub = player.onPlayerStateChanged.listen(
+      (state) {
+        _state = state;
+        if (state == PlayerState.playing) _started = true;
+      },
+      onError: (Object e, StackTrace st) {
+        AppLogger.error('音频状态流出错[$label]', e, st);
+      },
+    );
     try {
-      await _player.setReleaseMode(ReleaseMode.stop);
-    } catch (_) {}
-    _stateSub = _player.onPlayerStateChanged.listen((s) {
-      _state = s;
-      if (s == PlayerState.playing) _started = true;
-      if (s == PlayerState.completed) _complete();
-    });
-    _completeSub = _player.onPlayerComplete.listen((_) => _complete());
-    _cleanLegacyBuffers();
-  }
-
-  /// 旧版本曾把每句音频写成 single_play_buffer_*.mp3 落在硬盘上；启动时一次性清掉
-  void _cleanLegacyBuffers() {
-    try {
-      final dir = AppPaths.temp;
-      if (!dir.existsSync()) return;
-      for (final f in dir.listSync().whereType<File>()) {
-        final name = p.basename(f.path);
-        if (name.startsWith('single_play_buffer_') || name.startsWith('tts_reader_buf_')) {
-          try {
-            f.deleteSync();
-            AppLogger.info('已清理旧磁盘缓冲文件：$name', '');
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
-  }
-
-  void _complete() {
-    // 起播前收到的 completed 是上一次播放的迟到事件，必须忽略，否则会提前推进导致跳读
-    if (!_started) return;
-    final c = _done;
-    if (c != null && !c.isCompleted) c.complete();
-  }
-
-  Future<bool> _waitStarted(int gen, Duration timeout) async {
-    final deadline = DateTime.now().add(timeout);
-    while (gen == _gen) {
-      if (_state == PlayerState.playing || _state == PlayerState.completed) {
-        _started = true;
-        return true;
-      }
-      if (DateTime.now().isAfter(deadline)) return false;
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await player.setReleaseMode(ReleaseMode.stop);
+      await player.setPlayerMode(PlayerMode.mediaPlayer);
+    } catch (e) {
+      AppLogger.error('音频后端初始化失败[$label]', e);
     }
-    return false;
   }
 
-  /// 内存直出：音频字节直接交给系统解码器（Windows 走 MF 内存流），不落盘。
-  /// 仅当内存解码确实起不来时，才降级到【单个】播放管道文件，播完即删。
-  Future<void> playBytes(Uint8List bytes) async {
+  Future<void> _removeOwnFile() async {
+    if (_ownFile.isEmpty) return;
+    try {
+      final f = File(_ownFile);
+      if (f.existsSync()) f.deleteSync();
+    } catch (_) {}
+    _ownFile = '';
+  }
+
+  /// 播放一段字节，返回本次播放的代号（用于等待起播/结束）
+  Future<int> playBytes(Uint8List bytes, {bool forceFile = false}) async {
     await _ensureInit();
+    final player = _player!;
     final gen = ++_gen;
     _started = false;
     _state = PlayerState.stopped;
-    _done = Completer<void>();
-
     try {
-      await _player.play(BytesSource(bytes));
-      // Windows 的字节源是异步装载的：resume 可能早于 MediaSource 就绪而空转。
-      // 这里在三个时间点补 resume，避免为了等它而人为制造句间长静音。
-      for (final step in const [400, 900, 1500]) {
-        if (await _waitStarted(gen, Duration(milliseconds: step))) {
-          if (!_loggedMemory) {
-            _loggedMemory = true;
-            AppLogger.info('音频输出：内存直出（不落盘）', '');
-          }
-          return;
+      if (forceFile || _useFileFallback) {
+        await _playFromFile(player, bytes, gen);
+      } else {
+        await player.play(BytesSource(bytes), volume: 1.0);
+        // Windows 上 BytesSource 的 playing 事件偶发不来：先给一个极短等待，不行就转文件
+        await Future<void>.delayed(const Duration(milliseconds: 240));
+        if (_state != PlayerState.playing && gen == _gen && !_started) {
+          AppLogger.debug('BytesSource 未起播，切换文件管道[$label]');
+          _useFileFallback = true;
+          await _playFromFile(player, bytes, gen);
         }
-        if (gen != _gen) return;
-        try {
-          await _player.resume();
-        } catch (_) {}
       }
-      AppLogger.debug('内存解码未起播，降级单文件播放管道', '');
+      return gen;
     } catch (e) {
-      AppLogger.debug('内存解码不可用，降级单文件播放管道', '$e');
-    }
-    if (gen != _gen) return;
-    await _deletePipe();
-
-    final f = File(p.join(AppPaths.temp.path, 'play_pipe.mp3'));
-    await f.writeAsBytes(bytes, flush: true);
-    _pipeFile = f;
-    _started = false;
-    await _player.play(DeviceFileSource(f.path));
-    if (!await _waitStarted(gen, const Duration(seconds: 4))) {
-      throw Exception('音频起播失败：解码后端无响应');
+      AppLogger.error('音频播放失败[$label]', e);
+      _useFileFallback = true;
+      await _playFromFile(player, bytes, gen);
+      return gen;
     }
   }
 
-  Future<void> _deletePipe() async {
-    final f = _pipeFile;
-    _pipeFile = null;
-    if (f == null) return;
+  Future<void> _playFromFile(AudioPlayer player, Uint8List bytes, int gen) async {
+    await _removeOwnFile();
+    _ownFile = '${_pipePath}_$gen';
+    final f = File(_ownFile);
+    await f.writeAsBytes(bytes, flush: true);
+    if (gen != _gen) return;
+    await player.play(DeviceFileSource(_ownFile), volume: 1.0);
+  }
+
+  bool isPaused() => _state == PlayerState.paused;
+
+  Future<void> stop() async {
+    _gen++;
+    _started = false;
     try {
-      if (f.existsSync()) await f.delete();
+      await _player?.stop();
     } catch (_) {}
+    _state = PlayerState.stopped;
+    await _removeOwnFile();
   }
 
   Future<void> pause() async {
     try {
-      await _player.pause();
-    } catch (e) {
-      AppLogger.debug('暂停失败', '$e');
-    }
+      await _player?.pause();
+    } catch (_) {}
   }
 
   Future<void> resume() async {
     try {
-      await _player.resume();
-    } catch (e) {
-      AppLogger.debug('恢复失败', '$e');
-    }
+      await _player?.resume();
+    } catch (_) {}
   }
 
-  Future<void> stop() async {
-    _gen++;
-    _state = PlayerState.stopped;
-    _started = false;
-    try {
-      await _player.stop();
-    } catch (e) {
-      AppLogger.debug('停止失败', '$e');
+  Future<bool> waitStarted(int gen, {int timeoutMs = 1200}) async {
+    final deadline = DateTime.now().add(Duration(milliseconds: timeoutMs));
+    while (DateTime.now().isBefore(deadline)) {
+      if (gen != _gen) return false;
+      if (_started || _state == PlayerState.playing || _state == PlayerState.completed) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 40));
     }
-    unawaited(_deletePipe());
+    return _started && gen == _gen;
   }
 
-  /// 等待当前句真正播完。以解码器完成事件为准，绝不用字节长度估算超时来推进。
-  Future<void> waitFinished(bool Function() aborted, {bool Function()? isPaused}) async {
-    final gen = _gen;
-    final done = _done;
-    final deadline = DateTime.now().add(const Duration(minutes: 10));
-    var stoppedSince = DateTime.now();
-
+  /// 等待本句播完；句内暂停不算失败
+  Future<bool> waitFinished(
+    int gen, {
+    required bool Function() isInterrupted,
+    int timeoutMs = 600000,
+  }) async {
+    final watch = Stopwatch()..start();
     while (true) {
-      if (aborted() || gen != _gen) {
-        await _deletePipe();
-        return;
+      if (gen != _gen) return false;
+      if (isInterrupted()) return true;
+      if (!isPaused() && (_state == PlayerState.completed || _state == PlayerState.stopped)) {
+        // 给状态流一点余量，避免刚 play 就判结束
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        if (gen != _gen) return false;
+        if (_state == PlayerState.completed || _state == PlayerState.stopped) return true;
       }
-      if (done != null && done.isCompleted) {
-        await _deletePipe();
-        return;
+      if (watch.elapsedMilliseconds > timeoutMs) {
+        AppLogger.error('音频超时未结束[$label]', 'gen=$gen state=$_state');
+        return false;
       }
-      if (_started && _state == PlayerState.completed) {
-        await _deletePipe();
-        return;
-      }
-      // 极少数后端只发 stopped：仅在“未暂停”时把稳定停止视为播完
-      if (_started && _state == PlayerState.stopped) {
-        if (isPaused != null && isPaused()) {
-          stoppedSince = DateTime.now();
-        } else if (DateTime.now().difference(stoppedSince).inMilliseconds > 400) {
-          await _deletePipe();
-          return;
-        }
-      } else {
-        stoppedSince = DateTime.now();
-      }
-      if (DateTime.now().isAfter(deadline)) {
-        AppLogger.error('等待音频结束超时，强制结束本句', '');
-        await _deletePipe();
-        return;
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await Future<void>.delayed(const Duration(milliseconds: 80));
     }
   }
 
@@ -207,173 +171,350 @@ class AudioSink {
     _gen++;
     try {
       await _stateSub?.cancel();
-      await _completeSub?.cancel();
-      await _player.dispose();
     } catch (_) {}
-    await _deletePipe();
+    try {
+      await _player?.dispose();
+    } catch (_) {}
+    await _removeOwnFile();
+    _state = PlayerState.stopped;
   }
 }
 
-// ────────────────────────────── 睡眠定时 ──────────────────────────────
+// ────────────────────────────── 导出 ──────────────────────────────
 
-enum SleepMode { off, countdown, chapterEnd }
+class ExportReport {
+  final String path;
+  final int bytes;
+  final int written;
+  final int failed;
+  final int total;
+  final List<int> failedIndexes;
+  final bool cancelled;
 
-// ────────────────────────────── 播放器 ──────────────────────────────
+  ExportReport({
+    required this.path,
+    required this.bytes,
+    required this.written,
+    required this.failed,
+    required this.total,
+    required this.failedIndexes,
+    this.cancelled = false,
+  });
+}
+
+class Mp3Exporter {
+  /// 单文件合并导出：起止句由用户决定，失败句会汇总而不是静默丢内容
+  static Future<ExportReport> export({
+    required ParsedBook book,
+    required TtsEngine engine,
+    required String voice,
+    required double speed,
+    required String outputPath,
+    required int startIndex,
+    required int endIndex,
+    int concurrency = 4,
+    void Function(int done, int total, double ratio)? onProgress,
+    bool Function()? isCancelled,
+    void Function(String message)? onLog,
+  }) async {
+    final from = startIndex.clamp(0, math.max(0, book.sentences.length - 1)).toInt();
+    final to = endIndex.clamp(from, book.sentences.length - 1).toInt();
+    final total = to - from + 1;
+    final sink = File(outputPath).openWrite();
+    var bytesWritten = 0;
+    var written = 0;
+    var failed = 0;
+    final failedIndexes = <int>[];
+    var formatChecked = false;
+    final sem = Semaphore(concurrency.clamp(1, 8).toInt());
+    final watch = Stopwatch()..start();
+
+    try {
+      var cursor = from;
+      while (cursor <= to) {
+        if (isCancelled?.call() ?? false) {
+          return ExportReport(
+            path: outputPath,
+            bytes: bytesWritten,
+            written: written,
+            failed: failed,
+            total: total,
+            failedIndexes: failedIndexes,
+            cancelled: true,
+          );
+        }
+        final batch = <int>[];
+        for (var k = 0; k < sem.max && cursor + k <= to; k++) {
+          batch.add(cursor + k);
+        }
+        cursor += batch.length;
+
+        final results = await Future.wait(batch.map((index) async {
+          await sem.acquire();
+          try {
+            final bytes = await engine.synthesize(
+              text: book.sentences[index].text,
+              voice: voice,
+              speed: speed,
+            );
+            return MapEntry(index, bytes);
+          } catch (e) {
+            onLog?.call('第 ${index + 1} 句失败：$e');
+            return MapEntry<int, Uint8List?>(index, null);
+          } finally {
+            sem.release();
+          }
+        }));
+
+        for (final entry in results) {
+          final bytes = entry.value;
+          if (bytes == null || bytes.isEmpty) {
+            failed++;
+            failedIndexes.add(entry.key);
+            continue;
+          }
+          if (!formatChecked) {
+            formatChecked = true;
+            final head = String.fromCharCodes(bytes.take(4));
+            if (head == 'RIFF' || head == 'OggS' || head.startsWith('fLaC')) {
+              throw Exception('当前引擎输出的是 WAV/OGG 等非 MP3 数据，无法直接合并成单个 MP3。请先把引擎格式改为 mp3，或改用「逐句导出」。');
+            }
+          }
+          sink.add(bytes);
+          bytesWritten += bytes.length;
+          written++;
+        }
+        onProgress?.call(written + failed, total, (written + failed) / total);
+      }
+    } finally {
+      try {
+        await sink.flush();
+        await sink.close();
+      } catch (_) {}
+    }
+
+    watch.stop();
+    onLog?.call('导出结束：$written/$total 句，${formatFileSize(bytesWritten)}，耗时 ${watch.elapsed.inSeconds}s');
+    return ExportReport(
+      path: outputPath,
+      bytes: bytesWritten,
+      written: written,
+      failed: failed,
+      total: total,
+      failedIndexes: failedIndexes,
+    );
+  }
+
+  /// 文件名带书名 + 区间 + 时间，避免多次导出互相覆盖
+  static String defaultFileName({
+    required String bookTitle,
+    required int fromIndex,
+    required int toIndex,
+    String? chapterLabel,
+    DateTime? now,
+  }) {
+    final stamp = fileStamp(now ?? DateTime.now());
+    final range = '第${fromIndex + 1}-${toIndex + 1}句';
+    final parts = <String>[sanitizeFileName(bookTitle)];
+    if (chapterLabel != null && chapterLabel.trim().isNotEmpty) {
+      parts.add(sanitizeFileName(chapterLabel.trim()));
+    }
+    parts.add(range);
+    parts.add(stamp);
+    return '${sanitizeFileName(parts.join('_'))}.mp3';
+  }
+}
+
+// ────────────────────────────── 播放控制 ──────────────────────────────
 
 class ReaderPlayer extends ChangeNotifier {
-  final AppConfig config;
-
-  ReaderPlayer(this.config) : speed = config.speed;
-
   ParsedBook? book;
-  List<Sentence> sentences = const <Sentence>[];
-
-  int index = 0;
-  bool playing = false;
-  bool paused = false;
-  String? error;
-  String speechState = '';
-
-  double speed;
-  String voice = '';
   TtsEngine? engine;
+  AudioSink _sink = AudioSink('main');
+  AudioSink? _previewSink;
+
+  bool _active = false;
+  bool _paused = false;
+  String _error = '';
+  int index = 0;
+  double speed = 1.0;
+  String voice = '';
 
   int _session = 0;
   int _epoch = 0;
-  bool _active = false;
-  bool _disposed = false;
 
-  final AudioSink _sink = AudioSink();
-  final Map<String, Uint8List> _cache = <String, Uint8List>{};
-  final Set<String> _inFlightPrefetch = <String>{};
+  // LRU 音频缓存（有界，不再无限堆积已播过的句子）
+  final LinkedHashMap<String, Uint8List> _cache = LinkedHashMap<String, Uint8List>();
+  int maxBytes = 24 * 1024 * 1024;
   int _cacheBytes = 0;
-  static const int _maxCacheBytes = 36 * 1024 * 1024;
 
-  SleepMode sleepMode = SleepMode.off;
-  Duration? sleepRemaining;
-  int? _stopAtChapter;
-  Timer? _sleepTicker;
+  final Set<String> _prefetching = <String>{};
+  Semaphore _gate = Semaphore(4);
 
-  void Function(int charOffset)? onProgress;
+  int prefetchDepth = 4;
+  int sentenceGapMs = 200;
+  int poolSize = 4;
+  int bufferedAhead = 0;
+  String speechState = '就绪';
 
-  // ── 基础状态 ──
-
-  bool get hasBook => book != null && sentences.isNotEmpty;
-  int get total => sentences.length;
-  Sentence? get current => hasBook ? sentences[index.clamp(0, sentences.length - 1).toInt()] : null;
-  int get charOffset => current?.start ?? 0;
-  int get chapterIndex => book?.chapterIndexAt(charOffset) ?? 0;
-  String get chapterTitle => (book != null && book!.chapters.isNotEmpty)
-      ? book!.chapters[chapterIndex.clamp(0, book!.chapters.length - 1).toInt()].title
-      : '';
-
+  DateTime? _sleepUntil;
+  bool _sleepEndOfChapter = false;
+  Timer? _sleepTimer;
   Timer? _notifyTimer;
+  String? _pendingError;
 
-  void _notify() {
-    if (_disposed) return;
-    notifyListeners();
+  int get total => book?.sentences.length ?? 0;
+  String get current => index < total ? (book?.sentences[index].text ?? '') : '';
+  bool get playing => _active;
+  bool get paused => _paused;
+  String get error => _error;
+  bool get hasBook => book != null && total > 0;
+
+  int get charOffset => book == null || total == 0 ? 0 : book!.sentences[index.clamp(0, total - 1).toInt()].start;
+
+  int get chapterIndex {
+    if (book == null) return -1;
+    return book!.chapterIndexAt(charOffset);
   }
 
-  /// 预读是后台行为，节流通知，避免每合成一句就整页重绘
-  void _notifySoon() {
-    if (_disposed || _notifyTimer != null) return;
-    _notifyTimer = Timer(const Duration(milliseconds: 450), () {
-      _notifyTimer = null;
-      _notify();
-    });
+  String get chapterTitle {
+    final idx = chapterIndex;
+    if (book == null || idx < 0 || idx >= book!.chapters.length) return '';
+    return book!.chapters[idx].title;
   }
 
-  void attachBook(ParsedBook value, int startIndex, {TtsEngine? newEngine, String? newVoice}) {
+  int get bufferedCount => _cache.length;
+  int get bufferedBytes => _cacheBytes;
+  int get prefetchTarget => math.min(total, math.max(prefetchDepth, poolSize));
+  String get sleepLabel {
+    if (_sleepUntil == null && !_sleepEndOfChapter) return '关闭';
+    if (_sleepEndOfChapter) return '读完本章暂停';
+    final left = _sleepUntil!.difference(DateTime.now());
+    if (left.isNegative) return '关闭';
+    return '${left.inMinutes} 分 ${left.inSeconds % 60} 秒后暂停';
+  }
+
+  void _beginSession() {
     _session++;
-    _active = false;
-    playing = false;
-    paused = false;
-    error = null;
-    speechState = '';
+    _epoch++;
+    _notify();
+  }
+
+  /// 变更书籍/引擎/音色时必须让旧的会话彻底退出，避免两条 _loop 争抢音频
+  void _abortSession() {
+    _session++;
+  }
+
+  // ── 绑定 ────────────────────────────────────────────────
+
+  void attachBook(
+    ParsedBook parsed, {
+    int startIndex = 0,
+    TtsEngine? newEngine,
+    String? newVoice,
+  }) {
+    _abortSession();
     unawaited(_sink.stop());
-    book = value;
-    sentences = value.sentences;
-    index = startIndex.clamp(0, math.max(0, sentences.length - 1)).toInt();
+    book = parsed;
     if (newEngine != null) engine = newEngine;
-    if (newVoice != null && newVoice.isNotEmpty) voice = newVoice;
-    if (voice.isEmpty) voice = engine?.defaultVoice ?? '';
+    if (newVoice != null && newVoice.trim().isNotEmpty) voice = newVoice.trim();
+    if (voice.trim().isEmpty) voice = engine?.defaultVoice ?? '';
+    index = total == 0 ? 0 : startIndex.clamp(0, total - 1).toInt();
+    _active = false;
+    _paused = false;
+    _error = '';
+    speechState = '就绪';
     _dropCache();
     _notify();
-    onProgress?.call(charOffset);
-    if (engine != null && hasBook) prefetchAround();
+    unawaited(_prefetchNear(index));
   }
 
-  void setEngine(TtsEngine? value, {String? voice}) {
+  void setEngine(TtsEngine value, {String? preferredVoice}) {
     engine = value;
+    if (preferredVoice != null && preferredVoice.trim().isNotEmpty) {
+      voice = preferredVoice.trim();
+    } else if (voice.trim().isEmpty) {
+      voice = value.defaultVoice;
+    }
     _epoch++;
     _dropCache();
-    if (voice != null && voice.isNotEmpty) this.voice = voice;
-    if (_active) {
-      play(from: index);
-    } else {
-      _notify();
-    }
-  }
-
-  void setSpeed(double value) {
-    if ((speed - value).abs() < 0.001) return;
-    speed = value;
-    config.speed = value;
-    _epoch++;
-    _dropCache();
-    if (_active) {
-      play(from: index);
-    } else {
-      _notify();
-    }
+    if (_active) play(from: index);
+    _notify();
   }
 
   void setVoice(String value) {
-    if (voice == value) return;
-    voice = value;
+    final v = value.trim();
+    if (v.isEmpty || v == voice) return;
+    voice = v;
     _epoch++;
     _dropCache();
-    if (_active) {
-      play(from: index);
-    } else {
-      _notify();
-    }
-  }
-
-  void _dropCache() {
-    _cache.clear();
-    _cacheBytes = 0;
-    _inFlightPrefetch.clear();
-  }
-
-  // ── 播放控制 ──
-
-  void play({int? from}) {
-    if (!hasBook || engine == null) {
-      error = hasBook ? '未选择引擎' : '请先打开一本书';
-      _notify();
-      return;
-    }
-    if (from != null) {
-      index = from.clamp(0, sentences.length - 1).toInt();
-    } else if (speechState == '播放完毕' && index >= sentences.length - 1) {
-      index = 0; // 已读到末尾时再次点播放，从头开始
-    }
-    _active = true;
-    paused = false;
-    playing = true;
-    error = null;
-    final sid = ++_session;
+    if (_active) play(from: index);
     _notify();
+  }
+
+  void setSpeed(double value) {
+    final v = value.clamp(0.5, 3.0).toDouble();
+    if ((v - speed).abs() < 0.001) return;
+    speed = v;
+    _epoch++;
+    _dropCache();
+    if (_active) play(from: index);
+    _notify();
+  }
+
+  void setPrefetchDepth(int value) {
+    prefetchDepth = value.clamp(3, 10).toInt();
+    poolSize = prefetchDepth;
+    _gate = Semaphore(math.max(2, prefetchDepth));
+    _notify();
+  }
+
+  void setSentenceGap(int ms) {
+    sentenceGapMs = ms.clamp(0, 2000).toInt();
+    _notify();
+  }
+
+  // ── 播放控制 ────────────────────────────────────────────
+
+  Future<void> _run(int sid, {int? from}) async {
+    if (from != null) index = from;
+    await _sink.stop();
+    if (sid != _session || !_active) return;
     unawaited(_loop(sid));
   }
 
-  void pause() {
-    if (!_active) return;
-    paused = true;
-    playing = false;
-    unawaited(_sink.pause());
+  void play({int? from}) {
+    if (book == null || total == 0) return;
+    if (engine == null) {
+      _error = '尚未配置语音引擎，请到设置里选择';
+      speechState = '出错';
+      _notify();
+      return;
+    }
+    if (from != null) index = from.clamp(0, total - 1).toInt();
+    _active = true;
+    _paused = false;
+    _error = '';
+    speechState = '合成中';
+    final sid = ++_session;
     _notify();
+    unawaited(_run(sid));
+  }
+
+  void pause({bool toggle = false}) {
+    if (!_active) {
+      play();
+      return;
+    }
+    if (toggle && _paused) {
+      resume();
+      return;
+    }
+    _paused = true;
+    unawaited(_sink.pause());
+    speechState = '已暂停';
+    _notify();
+    _savePositionSoon();
   }
 
   void resume() {
@@ -381,771 +522,687 @@ class ReaderPlayer extends ChangeNotifier {
       play();
       return;
     }
-    paused = false;
-    playing = true;
+    _paused = false;
     unawaited(_sink.resume());
+    speechState = '播放中';
     _notify();
   }
 
   void toggle() {
-    if (!hasBook) return;
-    if (playing) {
-      pause();
-    } else if (_active && paused) {
+    if (!_active) {
+      play();
+      return;
+    }
+    if (_paused) {
       resume();
     } else {
-      play();
+      pause();
     }
   }
 
   void stop() {
     _session++;
     _active = false;
-    playing = false;
-    paused = false;
-    speechState = '';
+    _paused = false;
+    speechState = '已停止';
     unawaited(_sink.stop());
+    _cancelSleep();
     _notify();
-  }
-
-  void jumpTo(int value, {bool autoplay = true}) {
-    if (!hasBook) return;
-    final target = value.clamp(0, sentences.length - 1).toInt();
-    _session++;
-    _active = false;
-    playing = false;
-    paused = false;
-    unawaited(_sink.stop());
-    index = target;
-    _notify();
-    onProgress?.call(charOffset);
-    prefetchAround();
-    if (autoplay) play(from: target);
-  }
-
-  void next() {
-    if (!hasBook) return;
-    final target = math.min(sentences.length - 1, index + 1);
-    jumpTo(target, autoplay: playing || paused);
+    _savePositionSoon();
   }
 
   void previous() {
-    if (!hasBook) return;
-    final target = math.max(0, index - 1);
-    jumpTo(target, autoplay: playing || paused);
+    if (index > 0) jumpTo(index - 1, autoplay: _active);
+  }
+
+  void next() {
+    if (index + 1 < total) jumpTo(index + 1, autoplay: _active);
+  }
+
+  void jumpTo(int target, {bool autoplay = true}) {
+    if (total == 0) return;
+    final t = target.clamp(0, total - 1).toInt();
+    index = t;
+    _paused = false;
+    _error = '';
+    _notify();
+    _savePositionSoon();
+    if (autoplay) {
+      play(from: t);
+    } else {
+      _session++;
+      unawaited(_sink.stop());
+      _active = false;
+      speechState = '就绪';
+      unawaited(_prefetchNear(t));
+      _notify();
+    }
   }
 
   Future<void> _loop(int sid) async {
     while (_active && sid == _session) {
-      if (index < 0 || index >= sentences.length) {
+      if (index >= total) {
         _finish();
         return;
       }
-      final sentence = sentences[index];
-
-      if (_stopAtChapter != null) {
-        final chapter = book?.chapterIndexAt(sentence.start) ?? 0;
-        if (chapter > _stopAtChapter!) {
-          _stopAtChapter = null;
-          speechState = '已读完本章，自动停止';
-          pause();
-          _notify();
-          return;
-        }
+      if (_paused) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        continue;
       }
 
-      final epoch = _epoch;
-      final key = _key(sentence.text);
-      var data = _cache[key];
-      if (data == null) {
-        speechState = '合成中…';
-        _notify();
+      final sentence = book!.sentences[index];
+      final key = _key(sentence.text, voice, speed);
+      Uint8List? bytes = _cache[key];
+
+      if (bytes == null) {
+        speechState = '合成中';
+        _notifyThrottled();
         try {
-          data = await engine!.synthesize(text: sentence.text, voice: voice, speed: speed);
+          await _gate.acquire();
+          try {
+            bytes = await engine!.synthesize(text: sentence.text, voice: voice, speed: speed);
+          } finally {
+            _gate.release();
+          }
+          if (sid != _session) return;
+          _put(key, bytes);
         } catch (e, st) {
-          AppLogger.error('合成失败', e, st);
-          error = '$e';
+          if (sid != _session) return;
+          _error = '$e';
+          AppLogger.error('合成失败：${sentence.text.substring(0, math.min(20, sentence.text.length))}', e, st);
+          speechState = '出错';
           _active = false;
-          playing = false;
-          speechState = '';
           _notify();
           return;
         }
-        if (!_active || sid != _session) return;
-        if (epoch == _epoch && data.isNotEmpty) _put(key, data);
       }
-      if (!_active || sid != _session) return;
 
-      // 合成期间被暂停时先挂起，避免“暂停了却突然出声”
-      while (paused && _active && sid == _session) {
+      if (sid != _session || !_active) return;
+      while (_paused && sid == _session) {
         await Future<void>.delayed(const Duration(milliseconds: 120));
       }
-      if (!_active || sid != _session) return;
+      if (sid != _session) return;
 
-      speechState = playing ? '朗读中' : '已暂停';
+      speechState = '播放中';
+      _notifyThrottled();
       _notify();
-      // 关键：一开播就去合成后面 N 句，利用本句播放时间填缓存，减少句间停顿
-      _prefetchNear();
-      try {
-        await _sink.playBytes(data);
-      } catch (e, st) {
-        AppLogger.error('音频播放失败', e, st);
-        error = '播放失败：$e';
-        pause();
+
+      var gen = await _sink.playBytes(bytes);
+      var started = await _sink.waitStarted(gen, timeoutMs: 1200);
+      if (!started) {
+        AppLogger.debug('起播超时，改用文件管道重试');
+        gen = await _sink.playBytes(bytes, forceFile: true);
+        started = await _sink.waitStarted(gen, timeoutMs: 1800);
+      }
+      if (!started) {
+        if (sid != _session) return;
+        _error = '音频起播失败';
+        AppLogger.error('音频起播失败', '句 ${index + 1}/${total}');
+        speechState = '出错';
+        _active = false;
+        _notify();
         return;
       }
-      if (!_active || sid != _session) return;
 
-      // 不按字节估算时长（估短了会在音频没播完时推进，正是“跳读”的根因）
-      await _sink.waitFinished(
-        () => !_active || sid != _session,
-        isPaused: () => paused,
+      final finished = await _sink.waitFinished(
+        gen,
+        isInterrupted: () => sid != _session,
       );
-      if (!_active || sid != _session) return;
-
-      // 暂停状态下停在原句，不推进
-      while (paused && _active && sid == _session) {
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-      }
-      if (!_active || sid != _session) return;
-
-      if (index + 1 >= sentences.length) {
-        _finish();
+      if (sid != _session) return;
+      if (!finished) {
+        _error = '播放超时';
+        speechState = '出错';
+        _active = false;
+        _notify();
         return;
       }
+      if (_paused) continue;
+
+      // 预读窗口：播放时就把后面几句准备好
+      unawaited(_prefetchNear(index + 1));
+
+      if (_sleepEndOfChapter && index + 1 < total) {
+        final nextChapter = book!.chapterIndexAt(book!.sentences[index + 1].start);
+        if (nextChapter != chapterIndex) {
+          _sleepEndOfChapter = false;
+          _active = false;
+          speechState = '本章读完，已暂停';
+          _notify();
+          _savePositionSoon();
+          return;
+        }
+      }
+      if (_sleepUntil != null && DateTime.now().isAfter(_sleepUntil!)) {
+        _cancelSleep();
+        _active = false;
+        speechState = '定时到点，已暂停';
+        _notify();
+        _savePositionSoon();
+        return;
+      }
+
       index++;
-      onProgress?.call(charOffset);
+      _savePositionSoon();
       _notify();
-      final gap = config.sentenceGapMs.clamp(0, 2000).toInt();
-      if (gap > 0) await Future<void>.delayed(Duration(milliseconds: gap));
+      if (sentenceGapMs > 0) {
+        await Future<void>.delayed(Duration(milliseconds: sentenceGapMs));
+      }
     }
   }
 
   void _finish() {
     _active = false;
-    playing = false;
-    paused = false;
+    _paused = false;
     speechState = '播放完毕';
     _notify();
+    _savePositionSoon();
   }
 
-  // ── 预读 ──
+  String _key(String text, String voice, double speed) => '$voice|${speed.toStringAsFixed(2)}|${text.length}|${text.hashCode}';
 
-  String _key(String text) => '$voice|${speed.toStringAsFixed(2)}|${text.hashCode}|${text.length}';
-
-  void _put(String key, Uint8List data) {
-    if (_cache.length > 240 || _cacheBytes > _maxCacheBytes) {
-      final keys = _cache.keys.take(40).toList();
-      for (final k in keys) {
-        _cacheBytes -= _cache[k]?.length ?? 0;
-        _cache.remove(k);
-      }
+  void _put(String key, Uint8List bytes) {
+    final old = _cache.remove(key);
+    if (old != null) _cacheBytes -= old.length;
+    _cache[key] = bytes;
+    _cacheBytes += bytes.length;
+    while (_cache.length > math.max(10, prefetchDepth + 6) || _cacheBytes > maxBytes) {
+      final oldest = _cache.keys.first;
+      _cacheBytes -= _cache.remove(oldest)?.length ?? 0;
     }
-    _cache[key] = data;
-    _cacheBytes += data.length;
   }
 
-  int get prefetchTarget => config.prefetchDepth.clamp(3, 10).toInt();
+  void _dropCache() {
+    _cache.clear();
+    _cacheBytes = 0;
+    _prefetching.clear();
+  }
 
-  /// 当前句之后、已经在内存里备好的句数（不含正在合成）
-  int get bufferedAhead {
-    if (!hasBook) return 0;
-    var n = 0;
-    for (var i = index + 1; i <= index + prefetchTarget && i < sentences.length; i++) {
-      if (_cache.containsKey(_key(sentences[i].text))) n++;
+  Future<void> _prefetchNear(int center) async {
+    if (book == null || engine == null) return;
+    final targets = <int>[];
+    for (var i = center; i < math.min(total, center + prefetchDepth); i++) {
+      if (_cache.containsKey(_key(book!.sentences[i].text, voice, speed))) continue;
+      if (_prefetching.contains(_key(book!.sentences[i].text, voice, speed))) continue;
+      targets.add(i);
     }
-    return n;
-  }
-
-  int get inFlightAhead => _inFlightPrefetch.length;
-  int get bufferedBytes => _cacheBytes;
-  int get bufferedCount => _cache.length;
-
-  /// 打开书或跳转后立即预热当前句后面的窗口（也供后台持续补充调用）
-  void prefetchAround() => _prefetchNear();
-
-  void _prefetchNear() {
-    final depth = config.prefetchDepth.clamp(3, 10).toInt();
-    for (var i = index + 1; i <= index + depth && i < sentences.length; i++) {
+    bufferedAhead = targets.length;
+    for (final i in targets) {
       unawaited(_prefetchOne(i));
     }
+    _notifyThrottled();
   }
 
   Future<void> _prefetchOne(int i) async {
-    if (engine == null || i < 0 || i >= sentences.length) return;
-    final sentence = sentences[i];
-    final key = _key(sentence.text);
-    if (_cache.containsKey(key) || _inFlightPrefetch.contains(key)) return;
-    _inFlightPrefetch.add(key);
+    if (i < 0 || i >= total) return;
+    final text = book!.sentences[i].text;
+    final key = _key(text, voice, speed);
+    final voiceSnapshot = voice;
+    final speedSnapshot = speed;
     final epoch = _epoch;
+    if (_prefetching.contains(key) || _cache.containsKey(key)) return;
+    _prefetching.add(key);
     try {
-      final data = await engine!.synthesize(text: sentence.text, voice: voice, speed: speed);
-      if (epoch == _epoch && data.isNotEmpty) {
-        _put(key, data);
-        _notifySoon();
+      await _gate.acquire();
+      try {
+        final bytes = await engine!.synthesize(text: text, voice: voiceSnapshot, speed: speedSnapshot);
+        if (epoch == _epoch && voiceSnapshot == voice && speedSnapshot == speed) {
+          _put(key, bytes);
+          AppLogger.debug('预读完成 ${i + 1}/${total} ${formatFileSize(bytes.length)}');
+        }
+      } finally {
+        _gate.release();
       }
     } catch (e) {
-      AppLogger.debug('预读失败（已忽略）', '$e');
+      AppLogger.debug('预读失败 ${i + 1}', '$e');
     } finally {
-      _inFlightPrefetch.remove(key);
+      _prefetching.remove(key);
+      _notifyThrottled();
     }
   }
 
-  // ── 睡眠定时 ──
+  // ── 试听 ───────────────────────────────────────────────
+
+  Future<String> previewVoice({
+    required TtsEngine engine,
+    required String voice,
+    required double speed,
+  }) async {
+    _previewSink ??= AudioSink('preview');
+    final watch = Stopwatch()..start();
+    try {
+      await _previewSink!.stop();
+      final bytes = await engine.synthesize(text: '你好，这是当前发音人的试听效果。', voice: voice, speed: speed);
+      final gen = await _previewSink!.playBytes(bytes);
+      final started = await _previewSink!.waitStarted(gen, timeoutMs: 1500);
+      watch.stop();
+      if (!started) return '试听合成成功，但音频没能起播（${watch.elapsedMilliseconds}ms）';
+      return '试听成功 ${watch.elapsedMilliseconds}ms ${formatFileSize(bytes.length)}';
+    } catch (e) {
+      watch.stop();
+      return '试听失败：$e';
+    }
+  }
+
+  // ── 睡眠定时 ───────────────────────────────────────────
 
   void setSleepCountdown(Duration duration) {
-    _sleepTicker?.cancel();
-    sleepMode = SleepMode.countdown;
-    sleepRemaining = duration;
-    _sleepTicker = Timer.periodic(const Duration(seconds: 1), (t) {
-      final left = sleepRemaining;
-      if (left == null) return;
-      final next = left - const Duration(seconds: 1);
-      if (next <= Duration.zero) {
-        t.cancel();
-        sleepMode = SleepMode.off;
-        sleepRemaining = null;
-        speechState = '睡眠定时到，已暂停';
-        pause();
+    _cancelSleep();
+    _sleepUntil = DateTime.now().add(duration);
+    _sleepTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (_sleepUntil != null && DateTime.now().isAfter(_sleepUntil!)) {
+        _cancelSleep();
+        if (_active) {
+          _active = false;
+          _paused = false;
+          unawaited(_sink.stop());
+          speechState = '定时到点，已暂停';
+        }
         _notify();
-        return;
+      } else {
+        _notify();
       }
-      sleepRemaining = next;
-      _notify();
     });
     _notify();
   }
 
   void setSleepChapterEnd() {
-    _sleepTicker?.cancel();
-    sleepMode = SleepMode.chapterEnd;
-    sleepRemaining = null;
-    _stopAtChapter = chapterIndex;
+    _cancelSleep();
+    _sleepEndOfChapter = true;
     _notify();
+  }
+
+  void _cancelSleep() {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepUntil = null;
+    _sleepEndOfChapter = false;
   }
 
   void cancelSleep() {
-    _sleepTicker?.cancel();
-    sleepMode = SleepMode.off;
-    sleepRemaining = null;
-    _stopAtChapter = null;
+    _cancelSleep();
     _notify();
   }
 
-  String get sleepLabel {
-    switch (sleepMode) {
-      case SleepMode.off:
-        return '定时';
-      case SleepMode.chapterEnd:
-        return '本章后停';
-      case SleepMode.countdown:
-        final r = sleepRemaining;
-        if (r == null) return '定时';
-        final m = r.inMinutes;
-        final s = r.inSeconds % 60;
-        return '$m:${s.toString().padLeft(2, '0')}';
-    }
+  // ── 位置同步 ───────────────────────────────────────────
+
+  void Function(int charOffset, int sentenceIndex)? onProgress;
+  Timer? _saveTimer;
+
+  void _savePositionSoon() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 600), () {
+      onProgress?.call(charOffset, index);
+    });
   }
 
-  // ── 试听 ──
+  void flushProgress() {
+    _saveTimer?.cancel();
+    onProgress?.call(charOffset, index);
+  }
 
-  final AudioSink _previewSink = AudioSink();
+  void _notifyThrottled() {
+    if (_notifyTimer?.isActive ?? false) return;
+    _notifyTimer = Timer(const Duration(milliseconds: 200), _notify);
+  }
 
-  /// 试听：可用 voiceOverride 临时换音色试听，不改变当前朗读音色
-  Future<void> previewVoice(String previewText, {String? voiceOverride}) async {
-    if (engine == null) return;
-    try {
-      final data = await engine!.synthesize(text: previewText, voice: voiceOverride ?? voice, speed: speed);
-      await _previewSink.playBytes(data);
-    } catch (e) {
-      AppLogger.error('试听失败', e);
-      error = '试听失败：$e';
-      _notify();
+  void _notify() {
+    if (_pendingError.isNotEmpty) {
+      _error = _pendingError;
+      _pendingError = '';
     }
+    super.notifyListeners();
   }
 
   Future<void> disposePlayer() async {
-    _disposed = true;
-    _sleepTicker?.cancel();
+    _session++;
+    _cancelSleep();
     _notifyTimer?.cancel();
+    _saveTimer?.cancel();
     await _sink.dispose();
-    await _previewSink.dispose();
+    await _previewSink?.dispose();
+    _sink = AudioSink('main');
     super.dispose();
   }
 }
 
-// ────────────────────────────── 批量导出 MP3 ──────────────────────────────
-
-class Mp3Exporter {
-  static Future<int> export({
-    required List<Sentence> sentences,
-    required TtsEngine engine,
-    required String voice,
-    required double speed,
-    required int poolSize,
-    required String outPath,
-    required void Function(int done, int total) onProgress,
-    bool Function()? cancelled,
-  }) async {
-    final pool = poolSize.clamp(1, 16).toInt();
-    final file = File(outPath);
-    if (!file.parent.existsSync()) file.parent.createSync(recursive: true);
-    final sink = file.openWrite();
-    var done = 0;
-    final total = sentences.length;
-    final watch = Stopwatch()..start();
-    try {
-      for (var base = 0; base < total; base += pool) {
-        if (cancelled?.call() == true) break;
-        final end = math.min(base + pool, total);
-        final futures = <Future<Uint8List?>>[];
-        for (var i = base; i < end; i++) {
-          futures.add(_synthWithRetry(engine, sentences[i].text, voice, speed));
-        }
-        final results = await Future.wait(futures);
-        for (final data in results) {
-          if (data != null && data.isNotEmpty) {
-            sink.add(data);
-            done++;
-          }
-        }
-        onProgress(done, total);
-      }
-      await sink.flush();
-    } finally {
-      await sink.close();
-    }
-    watch.stop();
-    AppLogger.info('导出完成：$done/$total 句，${watch.elapsedMilliseconds}ms → $outPath');
-    return done;
-  }
-
-  static Future<Uint8List?> _synthWithRetry(
-    TtsEngine engine,
-    String text,
-    String voice,
-    double speed,
-  ) async {
-    for (var attempt = 0; attempt < 2; attempt++) {
-      try {
-        return await engine.synthesize(text: text, voice: voice, speed: speed);
-      } catch (e) {
-        if (attempt == 1) {
-          AppLogger.error('导出句失败（已跳过）', '$e');
-          return null;
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 400));
-      }
-    }
-    return null;
-  }
-}
-
-// ────────────────────────────── 搜索结果（字符级） ──────────────────────────────
+// ────────────────────────────── 搜索 ──────────────────────────────
 
 class SearchHit {
-  final int sentence;
   final int start;
   final int end;
-  final int chapter;
-  final String snippet;
-
-  const SearchHit({
-    required this.sentence,
-    required this.start,
-    required this.end,
-    required this.chapter,
-    required this.snippet,
-  });
+  final int sentence;
+  final String preview;
+  const SearchHit({required this.start, required this.end, required this.sentence, this.preview = ''});
 }
 
-// ────────────────────────────── 控制器（书 + 播放 + 配置） ──────────────────────────────
+// ────────────────────────────── 主控制器 ──────────────────────────────
+
+T? _firstOrNull<T>(Iterable<T> items, bool Function(T item) test) {
+  for (final item in items) {
+    if (test(item)) return item;
+  }
+  return null;
+}
 
 class ReaderController extends ChangeNotifier {
-  final AppConfig config;
-  final ReaderPlayer player;
+  ReaderController() {
+    _player = ReaderPlayer();
+    config = ConfigStore.instance.config;
+    player.addListener(_onPlayerChanged);
+    player.onProgress = _onProgress;
+    player.setSpeed(config.speed);
+    player.setPrefetchDepth(config.prefetchDepth);
+    player.setSentenceGap(config.sentenceGapMs);
+    final cfg = config.activeEngine;
+    if (cfg != null) {
+      engine = EngineFactory.create(cfg);
+      _readyForVoice(cfg);
+    }
+  }
 
+  late ReaderPlayer _player;
+  ReaderPlayer get player => _player;
+
+  AppConfig config;
+  BookEntry? _active;
+  TtsEngine? engine;
   ParsedBook? book;
   bool loading = false;
-  String status = '';
-  String? lastError;
+  String status = '就绪';
+  String lastError = '';
 
   List<SearchHit> searchHits = const <SearchHit>[];
-  String searchQuery = '';
   int searchCursor = -1;
+  String searchQuery = '';
+  String? _lowerCache;
+  String? _lowerBookId;
 
-  Timer? _saveTimer;
-
-  ReaderController(this.config) : player = ReaderPlayer(config) {
-    player.addListener(_onPlayerChanged);
-  }
-
-  void _onPlayerChanged() {
-    if (_disposedController) return;
-    notifyListeners();
-  }
-
-  bool _disposedController = false;
-
-  TtsEngine? get engine => player.engine;
   List<BookEntry> get shelf => config.shelf;
   List<Bookmark> get bookmarks => config.bookmarks;
+  List<Bookmark> get currentBookmarks => book == null ? [] : config.bookmarks.where((b) => b.bookId == book!.id).toList();
 
-  BookEntry? get currentEntry {
-    final id = book?.id;
-    if (id == null) return null;
-    for (final e in config.shelf) {
-      if (e.id == id) return e;
-    }
-    return null;
-  }
-
-  void _notify() {
+  void _onPlayerChanged() {
     notifyListeners();
   }
 
-  void _bindPlayer() {
-    player.onProgress = (offset) => _schedulePositionSave();
+  void _onProgress(int offset, int index) {
+    final entry = _active;
+    if (entry == null) return;
+    entry.charOffset = offset;
+    entry.lastReadAt = DateTime.now().toIso8601String();
+    config.positions[entry.id] = offset;
+    config.lastBookId = entry.id;
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
   }
 
-  // ── 打开 / 关闭 ──
-
-  Future<void> openPath(String path, {bool addToShelf = true}) async {
-    loading = true;
-    status = '正在解析…';
-    lastError = null;
-    _notify();
-    try {
-      final parsed = await BookParser.parseFile(path, config.rule);
-      await _activate(parsed, addToShelf: addToShelf);
-      status = '已打开：${parsed.title}';
-    } catch (e, st) {
-      AppLogger.error('打开文件失败', e, st);
-      lastError = '$e';
-      status = '打开失败';
-    } finally {
-      loading = false;
-      _notify();
-    }
-  }
-
-  Future<void> openText(String text) async {
-    loading = true;
-    status = '正在导入剪贴板…';
-    _notify();
-    try {
-      final parsed = await BookParser.parseClipboard(text, config.rule);
-      await _activate(parsed, addToShelf: true);
-      status = '临时阅读（关闭后不保留）';
-    } catch (e, st) {
-      AppLogger.error('剪贴板导入失败', e, st);
-      lastError = '$e';
-    } finally {
-      loading = false;
-      _notify();
-    }
-  }
-
-  Future<void> _activate(ParsedBook parsed, {required bool addToShelf}) async {
-    book = parsed;
-    final engineCfg = config.activeEngine;
-    TtsEngine? tts;
-    if (engineCfg != null) {
-      tts = EngineFactory.create(engineCfg);
-    }
-    final entry = parsed.ephemeral ? null : currentEntryById(parsed.id);
-    final savedOffset =
-        parsed.ephemeral ? 0 : (config.positions[parsed.id] ?? entry?.charOffset ?? 0);
-    final startIndex = parsed.sentenceIndexAt(savedOffset);
-    player.attachBook(parsed, startIndex, newEngine: tts, newVoice: engineCfg?.voice);
-    _bindPlayer();
-
-    if (!parsed.ephemeral && addToShelf) {
-      final existing = currentEntryById(parsed.id);
-      if (existing == null) {
-        config.shelf.add(BookEntry(
-          id: parsed.id,
-          title: parsed.title,
-          path: parsed.sourcePath,
-          format: parsed.format,
-          size: parsed.format == 'clip' ? parsed.totalChars : _sizeOf(parsed.sourcePath),
-          totalChars: parsed.totalChars,
-          charOffset: savedOffset,
-          addedAt: DateTime.now().toIso8601String(),
-          lastReadAt: DateTime.now().toIso8601String(),
-        ));
-      } else {
-        existing.title = parsed.title;
-        existing.totalChars = parsed.totalChars;
-        existing.charOffset = savedOffset;
-        existing.lastReadAt = DateTime.now().toIso8601String();
-      }
-    }
-    // 临时阅读不记录“上次打开”，避免污染书架与断点
-    if (!parsed.ephemeral) {
-      config.lastBookId = parsed.id;
-      ConfigStore.instance.scheduleSave();
-    }
-    _notify();
-  }
-
-  int _sizeOf(String path) {
-    try {
-      return File(path).existsSync() ? File(path).lengthSync() : 0;
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  BookEntry? currentEntryById(String id) {
-    for (final e in config.shelf) {
-      if (e.id == id) return e;
-    }
-    return null;
-  }
+  // ── 打开 / 关闭 ────────────────────────────────────────
 
   Future<void> openShelf(BookEntry entry) async {
-    if (entry.format == 'clip') {
-      lastError = '剪贴板文本为临时内容，请重新导入';
-      _notify();
-      return;
-    }
-    if (!File(entry.path).existsSync()) {
-      lastError = '源文件已移动或删除：${entry.path}';
-      _notify();
+    if (entry.path.isEmpty) {
+      _loadStatus('该条目没有源文件，无法重新打开');
       return;
     }
     await openPath(entry.path, addToShelf: false);
   }
 
-  void removeShelf(String id) {
-    config.shelf.removeWhere((e) => e.id == id);
-    config.positions.remove(id);
-    ConfigStore.instance.scheduleSave();
-    _notify();
-  }
-
-  Future<void> closeBook() async {
-    player.stop();
-    book = null;
-    _notify();
-  }
-
-  // ── 位置保存 ──
-
-  void _schedulePositionSave() {
-    _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 800), _savePositionNow);
-  }
-
-  void _savePositionNow() {
-    final b = book;
-    if (b == null || b.ephemeral) return;
-    final offset = player.charOffset;
-    config.positions[b.id] = offset;
-    final entry = currentEntryById(b.id);
-    if (entry != null) {
-      entry.charOffset = offset;
-      entry.totalChars = b.totalChars;
-      entry.lastReadAt = DateTime.now().toIso8601String();
-    }
-    ConfigStore.instance.scheduleSave();
-  }
-
-  void flushPosition() => _savePositionNow();
-
-  // ── 引擎 ──
-
-  void switchEngine(String id) {
-    final cfg = config.engines.firstWhere((e) => e.id == id, orElse: () => config.engines.first);
-    if (!cfg.enabled) {
-      if (cfg.kind == EngineKind.fish && cfg.fishKey.trim().isNotEmpty) cfg.enabled = true;
-      if (cfg.kind == EngineKind.custom && cfg.custom.url.trim().isNotEmpty) cfg.enabled = true;
-    }
-    config.activeEngineId = cfg.id;
-    final tts = EngineFactory.create(cfg);
-    player.setEngine(tts, voice: cfg.voice.isEmpty ? tts.defaultVoice : cfg.voice);
-    ConfigStore.instance.scheduleSave();
-    _notify();
-  }
-
-  void updateEngineConfig(EngineConfig cfg) {
-    final i = config.engines.indexWhere((e) => e.id == cfg.id);
-    if (i >= 0) {
-      config.engines[i] = cfg;
-    } else {
-      config.engines.add(cfg);
-    }
-    if (config.activeEngineId == cfg.id) {
-      player.setEngine(EngineFactory.create(cfg), voice: cfg.voice);
-    }
-    ConfigStore.instance.scheduleSave();
-    _notify();
-  }
-
-  void addEngine(EngineConfig cfg) {
-    config.engines.add(cfg);
-    ConfigStore.instance.scheduleSave();
-    _notify();
-  }
-
-  void removeEngine(String id) {
-    if (config.engines.length <= 1) return;
-    config.engines.removeWhere((e) => e.id == id);
-    if (config.activeEngineId == id) {
-      switchEngine(config.engines.first.id);
-    }
-    ConfigStore.instance.scheduleSave();
-    _notify();
-  }
-
-  Future<void> previewVoice(String voice) async {
-    player.setVoice(voice);
-    await player.previewVoice('你好，这是当前音色的试听效果。');
-  }
-
-  // ── 断句规则 ──
-
-  Future<void> applyRule(SentenceRule rule) async {
-    config.rule = rule;
-    ConfigStore.instance.scheduleSave();
-    final b = book;
-    if (b == null) return;
-    final offset = player.charOffset;
-    final wasPlaying = player.playing;
+  Future<void> openPath(String path, {bool addToShelf = true}) async {
     loading = true;
-    status = '正在按新规则重新断句…';
-    _notify();
+    status = '解析中…';
+    lastError = '';
+    searchHits = const <SearchHit>[];
+    searchCursor = -1;
+    searchQuery = '';
+    _lowerCache = null;
+    _lowerBookId = null;
+    notifyListeners();
     try {
-      final updated = await BookParser.resegment(b, rule, save: !b.ephemeral);
-      final newIndex = updated.sentenceIndexAt(offset);
-      player.stop();
-      book = updated;
-      player.attachBook(updated, newIndex);
-      status = '断句规则已更新，锚定在第 ${newIndex + 1} 句';
-      if (wasPlaying) player.play(from: newIndex);
+      final parsed = await BookParser.parseFile(path, config.rule);
+      _applyParsed(parsed, path: path, addToShelf: addToShelf);
     } catch (e, st) {
-      AppLogger.error('重新断句失败', e, st);
-      lastError = '$e';
-    } finally {
-      loading = false;
-      _notify();
+      _fail('解析失败', e, st);
     }
   }
 
-  // ── 搜索 ──
-
-  void search(String query) {
-    searchQuery = query;
-    searchCursor = -1;
-    final b = book;
-    if (query.trim().isEmpty || b == null) {
-      searchHits = const <SearchHit>[];
-      _notify();
+  Future<void> openText(String text, {String title = '剪贴板内容'}) async {
+    loading = true;
+    status = '解析中…';
+    notifyListeners();
+    try {
+      final parsed = BookParser.parseText(text, config.rule, title: title);
+      _applyParsed(parsed, path: '', addToShelf: false);
+    } catch (e, st) {
+      _fail('解析失败', e, st);
       return;
     }
-    final needle = query.toLowerCase();
-    final lower = b.fullText.toLowerCase();
-    final hits = <SearchHit>[];
-    var from = 0;
-    while (true) {
-      final pos = lower.indexOf(needle, from);
-      if (pos < 0) break;
-      final si = b.sentenceIndexAt(pos);
-      final chapter = b.chapterIndexAt(pos);
-      final s0 = math.max(0, pos - 24);
-      final s1 = math.min(b.fullText.length, pos + needle.length + 24);
-      final snippet = b.fullText
-          .substring(s0, s1)
-          .replaceAll(RegExp(r'\s+'), ' ')
-          .trim();
-      hits.add(SearchHit(
-        sentence: si,
-        start: pos,
-        end: pos + needle.length,
-        chapter: chapter,
-        snippet: snippet,
-      ));
-      from = pos + math.max(1, needle.length);
-      if (hits.length >= 2000) break;
-    }
-    searchHits = hits;
-    AppLogger.info('搜索「$query」命中 ${hits.length} 处');
-    _notify();
+    notifyListeners();
   }
 
-  SearchHit? get currentHit =>
-      searchCursor >= 0 && searchCursor < searchHits.length ? searchHits[searchCursor] : null;
+  void _applyParsed(ParsedBook parsed, {required String path, required bool addToShelf}) {
+    book = parsed;
+    final savedOffset = config.positions[parsed.id] ?? 0;
+    final start = parsed.sentenceIndexAt(savedOffset);
 
-  void searchNext({bool backwards = false}) {
-    if (searchHits.isEmpty) return;
-    if (searchCursor < 0) {
-      searchCursor = backwards ? searchHits.length - 1 : 0;
+    BookEntry? entry = _firstOrNull(config.shelf, (e) => e.id == parsed.id);
+    if (entry == null && addToShelf && !parsed.ephemeral) {
+      entry = BookEntry(
+        id: parsed.id,
+        title: parsed.title,
+        path: path,
+        format: parsed.format,
+        size: path.isEmpty ? parsed.totalChars : File(path).lengthSync(),
+        totalChars: parsed.totalChars,
+        charOffset: savedOffset,
+        addedAt: DateTime.now().toIso8601String(),
+        fingerprint: parsed.fingerprint,
+      );
+      config.shelf.insert(0, entry);
+    } else if (entry != null) {
+      entry.totalChars = parsed.totalChars;
+      entry.fingerprint = parsed.fingerprint;
+      entry.title = parsed.title;
+      if (path.isNotEmpty) {
+        entry.path = path;
+        try {
+          entry.size = File(path).lengthSync();
+        } catch (_) {}
+      }
+    }
+    _active = entry;
+
+    final engineCfg = config.activeEngine;
+    final tts = engineCfg == null ? null : EngineFactory.create(engineCfg);
+    engine = tts;
+    player.attachBook(
+      parsed,
+      startIndex: start,
+      newEngine: tts,
+      newVoice: engineCfg?.voice,
+    );
+    player.setSpeed(config.speed);
+    player.setPrefetchDepth(config.prefetchDepth);
+    player.setSentenceGap(config.sentenceGapMs);
+
+    loading = false;
+    status = '已打开 ${parsed.title}';
+    lastError = '';
+    config.lastBookId = parsed.id;
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  void _fail(String message, Object e, StackTrace st) {
+    loading = false;
+    status = message;
+    lastError = '$e';
+    AppLogger.error(message, e, st);
+    notifyListeners();
+  }
+
+  void _loadStatus(String message) {
+    status = message;
+    lastError = '';
+    notifyListeners();
+  }
+
+  void closeBook() {
+    if (_active != null) {
+      flushPosition();
+    }
+    player.stop();
+    book = null;
+    _active = null;
+    searchHits = const <SearchHit>[];
+    searchQuery = '';
+    searchCursor = -1;
+    _lowerCache = null;
+    _lowerBookId = null;
+    status = '就绪';
+    notifyListeners();
+  }
+
+  void forgetBook(String id) {
+    config.shelf.removeWhere((e) => e.id == id);
+    config.positions.remove(id);
+    config.bookmarks.removeWhere((b) => b.bookId == id);
+    if (book?.id == id) closeBook();
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  void renameBook(String id, String title) {
+    for (final entry in config.shelf) {
+      if (entry.id == id) entry.title = title;
+    }
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  // ── 引擎 / 音色 ────────────────────────────────────────
+
+  Future<void> switchEngine(String id) async {
+    config.activeEngineId = id;
+    ConfigStore.instance.scheduleSave();
+    final cfg = config.activeEngine;
+    if (cfg == null) return;
+    final tts = EngineFactory.create(cfg);
+    engine = tts;
+    _readyForVoice(cfg);
+    player.setEngine(tts, preferredVoice: cfg.voice);
+    notifyListeners();
+  }
+
+  /// 保证 Fish 引擎不会拿着"没有发音人"的空音色去请求
+  void _readyForVoice(EngineConfig cfg) {
+    if (cfg.voice.trim().isNotEmpty) return;
+    if (cfg.kind == EngineKind.fish) {
+      config.ensureDefaultVoices();
+      final v = config.voicesOf(cfg.id);
+      cfg.voice = v.isNotEmpty ? v.first.voiceId : defaultFishVoiceId;
+    } else if (cfg.kind == EngineKind.microsoft) {
+      cfg.voice = 'zh-CN-XiaoxiaoNeural';
     } else {
-      searchCursor = backwards
-          ? (searchCursor - 1 + searchHits.length) % searchHits.length
-          : (searchCursor + 1) % searchHits.length;
+      cfg.voice = 'default';
     }
-    player.jumpTo(searchHits[searchCursor].sentence, autoplay: false);
-    _notify();
   }
 
-  void gotoHit(int index) {
-    if (searchHits.isEmpty) return;
-    searchCursor = index.clamp(0, searchHits.length - 1).toInt();
-    player.jumpTo(searchHits[searchCursor].sentence, autoplay: false);
-    _notify();
+  /// 音色提交一次到位：只重启一次播放
+  void selectVoice(VoiceEntry entry) {
+    final cfg = _firstOrNull(config.engines, (e) => e.id == entry.engineId);
+    if (cfg == null) return;
+    cfg.voice = entry.voiceId;
+    ConfigStore.instance.scheduleSave();
+    if (config.activeEngineId != entry.engineId) {
+      config.activeEngineId = entry.engineId;
+      final tts = EngineFactory.create(cfg);
+      engine = tts;
+      player.setEngine(tts, preferredVoice: entry.voiceId);
+    } else {
+      player.setVoice(entry.voiceId);
+    }
+    notifyListeners();
   }
 
-  // ── 书签 ──
+  /// 直接按引擎 + 音色 ID 提交（内置音色没有 VoiceEntry）
+  void selectVoiceId(String engineId, String voiceId) {
+    final cfg = _firstOrNull(config.engines, (e) => e.id == engineId);
+    if (cfg == null || voiceId.trim().isEmpty) return;
+    cfg.voice = voiceId.trim();
+    ConfigStore.instance.scheduleSave();
+    if (config.activeEngineId != engineId) {
+      config.activeEngineId = engineId;
+      final tts = EngineFactory.create(cfg);
+      engine = tts;
+      player.setEngine(tts, preferredVoice: voiceId.trim());
+    } else {
+      player.setVoice(voiceId.trim());
+    }
+    notifyListeners();
+  }
 
-  void addBookmark(String note) {
-    final b = book;
-    if (b == null) return;
-    final s = player.current;
-    if (s == null) return;
-    config.bookmarks.add(Bookmark(
-      id: md5Hex('${b.id}|${s.start}|${DateTime.now().microsecondsSinceEpoch}'),
-      bookId: b.id,
-      bookTitle: b.title,
-      charOffset: s.start,
-      sentenceIndex: player.index,
+  void addVoice(String engineId, String name, String voiceId, {String note = ''}) {
+    config.voices.add(VoiceEntry(
+      id: md5Hex('${DateTime.now().microsecondsSinceEpoch}'),
+      name: name.trim().isEmpty ? '未命名发音人' : name.trim(),
+      engineId: engineId,
+      voiceId: voiceId.trim(),
       note: note,
-      createdAt: DateTime.now().toIso8601String(),
     ));
     ConfigStore.instance.scheduleSave();
-    _notify();
+    notifyListeners();
   }
 
-  void removeBookmark(String id) {
-    config.bookmarks.removeWhere((e) => e.id == id);
-    ConfigStore.instance.scheduleSave();
-    _notify();
-  }
-
-  Future<void> openBookmark(Bookmark mark) async {
-    if (book?.id != mark.bookId) {
-      final entry = currentEntryById(mark.bookId);
-      if (entry == null) {
-        lastError = '书签所属书籍已不在书架中';
-        _notify();
-        return;
+  void renameVoice(String voiceId, String name, {String? note}) {
+    for (final v in config.voices) {
+      if (v.id == voiceId) {
+        v.name = name;
+        if (note != null) v.note = note;
       }
-      await openShelf(entry);
     }
-    final b = book;
-    if (b == null) return;
-    player.jumpTo(b.sentenceIndexAt(mark.charOffset), autoplay: false);
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
   }
 
-  // ── 设置项 ──
+  void removeVoice(String voiceId) {
+    config.voices.removeWhere((v) => v.id == voiceId);
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  void setSpeed(double value) {
+    config.speed = value;
+    player.setSpeed(value);
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  void setPoolSize(int value) {
+    config.poolSize = value.clamp(1, 16).toInt();
+    player.setPrefetchDepth(value.clamp(3, 10).toInt());
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  void setPrefetchDepth(int value) {
+    config.prefetchDepth = value.clamp(3, 10).toInt();
+    player.setPrefetchDepth(config.prefetchDepth);
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  void setSentenceGap(int ms) {
+    config.sentenceGapMs = ms.clamp(0, 2000).toInt();
+    player.setSentenceGap(config.sentenceGapMs);
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
 
   void setColors({int? bg, int? fg, int? highlight}) {
     if (bg != null) config.bgColor = bg;
     if (fg != null) config.fgColor = fg;
     if (highlight != null) config.highlightColor = highlight;
     ConfigStore.instance.scheduleSave();
-    _notify();
+    notifyListeners();
   }
 
   void setTypography({double? fontSize, double? lineHeight, bool? autoCenter, bool? autoInvert}) {
@@ -1154,128 +1211,236 @@ class ReaderController extends ChangeNotifier {
     if (autoCenter != null) config.autoCenter = autoCenter;
     if (autoInvert != null) config.autoInvertText = autoInvert;
     ConfigStore.instance.scheduleSave();
-    _notify();
+    notifyListeners();
   }
 
-  void setPoolSize(int size) {
-    config.poolSize = size.clamp(1, 16).toInt();
+  // ── 断句规则 ───────────────────────────────────────────
+
+  void applyRule(SentenceRule rule) {
+    config.rule = rule;
+    final currentOffset = player.charOffset;
+    final parsed = book;
+    if (parsed != null) {
+      final updated = BookParser.resegment(parsed, rule);
+      final start = updated.sentenceIndexAt(currentOffset);
+      book = updated;
+      player.attachBook(updated, startIndex: start);
+      status = '断句规则已更新（${updated.totalChars} 字 / ${updated.sentences.length} 句）';
+    }
     ConfigStore.instance.scheduleSave();
-    _notify();
+    notifyListeners();
   }
 
-  void setSentenceGap(int ms) {
-    config.sentenceGapMs = ms.clamp(0, 2000).toInt();
+  // ── 书签 ───────────────────────────────────────────────
+
+  void addBookmark({String note = ''}) {
+    final parsed = book;
+    if (parsed == null) return;
+    config.bookmarks.insert(
+      0,
+      Bookmark(
+        id: md5Hex('${DateTime.now().microsecondsSinceEpoch}'),
+        bookId: parsed.id,
+        bookTitle: parsed.title,
+        charOffset: player.charOffset,
+        sentenceIndex: player.index,
+        note: note.trim().isEmpty
+            ? parsed.sentences[player.index.clamp(0, parsed.sentences.length - 1).toInt()].text
+            : note.trim(),
+        createdAt: DateTime.now().toIso8601String(),
+      ),
+    );
     ConfigStore.instance.scheduleSave();
-    _notify();
+    notifyListeners();
   }
 
-  void setPrefetchDepth(int depth) {
-    config.prefetchDepth = depth.clamp(3, 10).toInt();
+  void removeBookmark(String id) {
+    config.bookmarks.removeWhere((b) => b.id == id);
     ConfigStore.instance.scheduleSave();
-    _notify();
+    notifyListeners();
   }
 
-  // ── 发音人管理 ──
-
-  void addVoice(String name, String voiceId, {String? note, String? engineId}) {
-    final eid = engineId ?? config.activeEngineId;
-    final vid = voiceId.trim();
-    if (vid.isEmpty) return;
-    for (final v in config.voices) {
-      if (v.engineId == eid && v.voiceId == vid) {
-        if (name.trim().isNotEmpty) v.name = name.trim();
-        if (note != null) v.note = note;
-        ConfigStore.instance.scheduleSave();
-        _notify();
+  Future<void> openBookmark(Bookmark bookmark) async {
+    if (book?.id != bookmark.bookId) {
+      final entry = _firstOrNull(config.shelf, (e) => e.id == bookmark.bookId);
+      if (entry == null) {
+        _loadStatus('这本书已不在书架中');
         return;
       }
+      await openShelf(entry);
     }
-    config.voices.add(VoiceEntry(
-      id: md5Hex('$eid|$vid|${DateTime.now().microsecondsSinceEpoch}'),
-      name: name.trim().isEmpty ? vid : name.trim(),
-      engineId: eid,
-      voiceId: vid,
-      note: note ?? '',
-    ));
-    ConfigStore.instance.scheduleSave();
-    _notify();
+    final parsed = book;
+    if (parsed == null) return;
+    player.jumpTo(parsed.sentenceIndexAt(bookmark.charOffset));
   }
 
-  void renameVoice(String id, String name) {
-    for (final v in config.voices) {
-      if (v.id == id) {
-        v.name = name.trim().isEmpty ? v.name : name.trim();
+  // ── 搜索 ───────────────────────────────────────────────
+
+  /// 全文小写版本按书缓存一次，避免每次按键都重建
+  String _lowerOf(ParsedBook parsed) {
+    if (_lowerBookId == parsed.id && _lowerCache != null) return _lowerCache!;
+    _lowerBookId = parsed.id;
+    _lowerCache = parsed.fullText.toLowerCase();
+    return _lowerCache!;
+  }
+
+  int search(String query) {
+    final parsed = book;
+    searchQuery = query;
+    if (parsed == null || query.trim().isEmpty) {
+      searchHits = const <SearchHit>[];
+      searchCursor = -1;
+      notifyListeners();
+      return 0;
+    }
+    final needle = query.toLowerCase();
+    final lower = _lowerOf(parsed);
+    final hits = <SearchHit>[];
+    var start = 0;
+    while (hits.length < 2000) {
+      final idx = lower.indexOf(needle, start);
+      if (idx < 0) break;
+      final end = idx + needle.length;
+      hits.add(SearchHit(
+        start: idx,
+        end: end,
+        sentence: parsed.sentenceIndexAt(idx),
+        preview: _previewAt(parsed, idx, end),
+      ));
+      start = idx + math.max(1, needle.length);
+    }
+    searchHits = hits;
+    searchCursor = -1;
+    notifyListeners();
+    return hits.length;
+  }
+
+  String _previewAt(ParsedBook parsed, int start, int end) {
+    final from = math.max(0, start - 12);
+    final to = math.min(parsed.fullText.length, end + 12);
+    return parsed.fullText.substring(from, to).replaceAll('\n', ' ');
+  }
+
+  /// 输入时只高亮不跳转；显式导航（回车/上下）才动播放位置
+  bool gotoHit(int hitIndex, {bool autoplay = false}) {
+    if (searchHits.isEmpty) return false;
+    final i = hitIndex.clamp(0, searchHits.length - 1).toInt();
+    searchCursor = i;
+    final hit = searchHits[i];
+    player.jumpTo(hit.sentence, autoplay: autoplay);
+    notifyListeners();
+    return true;
+  }
+
+  bool searchNext({bool autoplay = false}) {
+    if (searchHits.isEmpty) return false;
+    final next = searchCursor < 0 ? 0 : (searchCursor + 1) % searchHits.length;
+    return gotoHit(next, autoplay: autoplay);
+  }
+
+  bool searchPrev({bool autoplay = false}) {
+    if (searchHits.isEmpty) return false;
+    final prev = searchCursor <= 0 ? searchHits.length - 1 : searchCursor - 1;
+    return gotoHit(prev, autoplay: autoplay);
+  }
+
+  /// 距当前阅读位置最近的一条命中
+  int nearestHitIndex() {
+    if (searchHits.isEmpty) return -1;
+    final offset = player.charOffset;
+    var best = 0;
+    var bestDelta = 1 << 62;
+    for (var i = 0; i < searchHits.length; i++) {
+      final delta = (searchHits[i].start - offset).abs();
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        best = i;
       }
     }
-    ConfigStore.instance.scheduleSave();
-    _notify();
+    return best;
   }
 
-  void removeVoice(String id) {
-    config.voices.removeWhere((v) => v.id == id);
-    ConfigStore.instance.scheduleSave();
-    _notify();
+  // ── 导出 / 备份 ────────────────────────────────────────
+
+  String exportFileName({required int fromIndex, required int toIndex}) {
+    final parsed = book;
+    if (parsed == null) return 'tts_export.mp3';
+    final chapterIdx = parsed.chapterIndexAt(parsed.charOffsetOf(fromIndex));
+    final label = chapterIdx < 0 ? null : parsed.chapters[chapterIdx].title;
+    return Mp3Exporter.defaultFileName(
+      bookTitle: parsed.title,
+      fromIndex: fromIndex,
+      toIndex: toIndex,
+      chapterLabel: label,
+    );
   }
 
-  void selectVoice(String engineId, String voiceId) {
-    final i = config.engines.indexWhere((e) => e.id == engineId);
-    if (i < 0) return;
-    config.engines[i].voice = voiceId;
-    if (config.activeEngineId == engineId) {
-      player.setVoice(voiceId);
-    }
-    ConfigStore.instance.scheduleSave();
-    _notify();
+  Future<ExportReport> exportMp3({
+    required String outputPath,
+    required int fromIndex,
+    required int toIndex,
+    int concurrency = 4,
+    void Function(int done, int total, double ratio)? onProgress,
+    bool Function()? isCancelled,
+    void Function(String message)? onLog,
+  }) async {
+    final parsed = book;
+    final tts = engine;
+    if (parsed == null || tts == null) throw Exception('还没有打开的书');
+    return Mp3Exporter.export(
+      book: parsed,
+      engine: tts,
+      voice: player.voice,
+      speed: player.speed,
+      outputPath: outputPath,
+      startIndex: fromIndex,
+      endIndex: toIndex,
+      concurrency: concurrency,
+      onProgress: onProgress,
+      isCancelled: isCancelled,
+      onLog: onLog,
+    );
   }
 
-  // ── 备份 / 恢复 ──
-
-  String exportBackup() => BackupService.export(config);
+  Future<String> exportBackup() async {
+    final stamp = fileStamp(DateTime.now());
+    final file = File(p.join(AppPaths.configDir.path, 'backup_$stamp.json'));
+    await file.writeAsString(BackupService.export(config), flush: true);
+    return file.path;
+  }
 
   Future<void> importBackup(String jsonText) async {
-    final cfg = BackupService.import(jsonText);
-    config.version = cfg.version;
-    config.engines = cfg.engines;
-    config.activeEngineId = cfg.activeEngineId;
-    config.speed = cfg.speed;
-    config.poolSize = cfg.poolSize;
-    config.autoCenter = cfg.autoCenter;
-    config.autoInvertText = cfg.autoInvertText;
-    config.fontSize = cfg.fontSize;
-    config.lineHeight = cfg.lineHeight;
-    config.bgColor = cfg.bgColor;
-    config.fgColor = cfg.fgColor;
-    config.highlightColor = cfg.highlightColor;
-    config.rule = cfg.rule;
-    config.shelf = cfg.shelf;
-    config.bookmarks = cfg.bookmarks;
-    config.positions = cfg.positions;
-    config.logLevel = cfg.logLevel;
-    config.voices = cfg.voices;
-    config.sentenceGapMs = cfg.sentenceGapMs;
-    config.prefetchDepth = cfg.prefetchDepth;
-    AppLogger.setLevel(AppLogger.levelFromName(cfg.logLevel));
-    player.speed = cfg.speed;
-    player.voice = cfg.activeEngine?.voice ?? '';
-    switchEngine(cfg.activeEngineId);
+    final restored = BackupService.import(jsonText);
+    config = restored;
+    ConfigStore.instance.config = restored;
     await ConfigStore.instance.saveNow();
-    _notify();
-    AppLogger.info('配置恢复完成：${config.engines.length} 引擎 / ${config.shelf.length} 本 / ${config.bookmarks.length} 书签');
+    final cfg = config.activeEngine;
+    if (cfg != null) {
+      engine = EngineFactory.create(cfg);
+      player.setEngine(engine!, preferredVoice: cfg.voice);
+    }
+    notifyListeners();
   }
 
-  Future<void> clearBookCache() async {
-    await BookCache.clear();
-    status = '缓存已清空';
-    _notify();
+  void clearBookCache() {
+    final removed = BookCache.clear();
+    status = '已清理 $removed 本解析缓存';
+    notifyListeners();
+  }
+
+  int cacheBytes() => BookCache.totalBytes();
+
+  void flushPosition() {
+    player.flushProgress();
+    unawaited(ConfigStore.instance.saveNow());
   }
 
   @override
   void dispose() {
-    _disposedController = true;
+    flushPosition();
     player.removeListener(_onPlayerChanged);
-    _saveTimer?.cancel();
-    _savePositionNow();
     unawaited(player.disposePlayer());
+    ConfigStore.instance.scheduleSave();
     super.dispose();
   }
 }

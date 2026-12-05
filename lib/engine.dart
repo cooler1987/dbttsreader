@@ -110,6 +110,9 @@ abstract class TtsEngine {
   String get name;
   String get defaultVoice;
 
+  /// 合成结果的容器格式，导出时用来判断能否直接拼接
+  String get audioFormat => 'mp3';
+
   Future<Uint8List> synthesize({
     required String text,
     required String voice,
@@ -130,6 +133,7 @@ class MicrosoftEngine implements TtsEngine {
   static String? _region;
   static int _expires = 0;
   static Future<Map<String, String>>? _inFlightAuth;
+  static String _tokenRouteKey = '';
 
   final NetworkRoute route;
   final int bitrate;
@@ -167,12 +171,14 @@ class MicrosoftEngine implements TtsEngine {
 
   Future<Map<String, String>> _endpoint(http.Client client) async {
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (_token != null && _region != null && _expires > now + 60000) {
+    // token 与路由（代理）绑定：换了网络策略要重新取
+    if (_token != null && _region != null && _expires > now + 60000 && _tokenRouteKey == route.key) {
       return {'token': _token!, 'region': _region!};
     }
-    if (_inFlightAuth != null) return _inFlightAuth!;
+    final inflight = _inFlightAuth;
+    if (inflight != null) return inflight;
 
-    _inFlightAuth = () async {
+    final future = () async {
       try {
         final stamp = _stamp(DateTime.now());
         final nonce = DateTime.now().microsecondsSinceEpoch.toString().padLeft(32, '0');
@@ -195,8 +201,8 @@ class MicrosoftEngine implements TtsEngine {
           throw Exception('微软认证失败：HTTP ${res.statusCode}');
         }
         final data = jsonDecode(utf8.decode(res.bodyBytes));
-        final token = asString(data['t']);
-        final region = asString(data['r'], 'eastasia');
+        final token = asString(asMap(data)['t']);
+        final region = asString(asMap(data)['r'], 'eastasia');
         var expires = DateTime.now().millisecondsSinceEpoch + 600000;
         try {
           final parts = token.split('.');
@@ -205,24 +211,27 @@ class MicrosoftEngine implements TtsEngine {
             while (payloadPart.length % 4 != 0) {
               payloadPart += '=';
             }
-            final payload = jsonDecode(utf8.decode(base64Decode(payloadPart)));
+            final payload = asMap(jsonDecode(utf8.decode(base64Decode(payloadPart))));
             if (payload['exp'] is num) expires = (payload['exp'] as num).toInt() * 1000;
           }
         } catch (_) {}
         _token = token;
         _region = region;
         _expires = expires;
+        _tokenRouteKey = route.key;
         AppLogger.info('微软 Token 换取成功 [区域: $region]');
-        return {'token': token, 'region': region};
+        return <String, String>{'token': token, 'region': region};
       } finally {
         _inFlightAuth = null;
       }
     }();
-    return _inFlightAuth!;
+
+    _inFlightAuth = future;
+    return future;
   }
 
   String _buildSsml(String text, String voice, double speed) {
-    final rateValue = ((speed - 1) * 100).round();
+    final rateValue = ((speed - 1) * 100).round().clamp(-100, 200).toInt();
     final rate = rateValue >= 0 ? '+$rateValue%' : '$rateValue%';
     final escaped = text
         .replaceAll('&', '&amp;')
@@ -230,10 +239,12 @@ class MicrosoftEngine implements TtsEngine {
         .replaceAll('>', '&gt;')
         .replaceAll('"', '&quot;')
         .replaceAll("'", '&apos;');
-    final lang = voice.contains('-') ? voice.split('-').take(2).join('-') : 'zh-CN';
+    final langRaw = voice.contains('-') ? voice.split('-').take(2).join('-') : 'zh-CN';
+    final lang = langRaw.replaceAll(RegExp(r'[^A-Za-z0-9-]'), '');
+    final safeVoice = voice.replaceAll(RegExp(r'[^A-Za-z0-9\-_]'), '');
     return '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
         'xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="$lang">'
-        '<voice name="$voice"><prosody rate="$rate" pitch="+0%" volume="+0%">$escaped</prosody>'
+        '<voice name="$safeVoice"><prosody rate="$rate" pitch="+0%" volume="+0%">$escaped</prosody>'
         '</voice></speak>';
   }
 
@@ -245,23 +256,22 @@ class MicrosoftEngine implements TtsEngine {
   }) async {
     final client = await HttpClientFactory.create(route, timeout: const Duration(seconds: 20));
     final stopwatch = Stopwatch()..start();
-    try {
-      final ssml = _buildSsml(text, voice, speed);
-      final format = bitrate >= 128
-          ? 'audio-16khz-128kbitrate-mono-mp3'
-          : 'audio-16khz-64kbitrate-mono-mp3';
+    final ssml = _buildSsml(text, voice, speed);
+    final format = bitrate >= 128
+        ? 'audio-16khz-128kbitrate-mono-mp3'
+        : 'audio-16khz-64kbitrate-mono-mp3';
 
-      for (var attempt = 0; attempt < 3; attempt++) {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
         final endpoint = await _endpoint(client);
         final url = Uri.parse(
           'https://${endpoint['region']}.tts.speech.microsoft.com/cognitiveservices/v1',
         );
-        final useBearer = attempt >= 2;
         final res = await client
             .post(
               url,
               headers: {
-                'Authorization': useBearer ? 'Bearer ${endpoint['token']}' : endpoint['token']!,
+                'Authorization': 'Bearer ${endpoint['token']}',
                 'X-Microsoft-OutputFormat': format,
                 'User-Agent': 'okhttp/4.5.0',
                 'Content-Type': 'application/ssml+xml',
@@ -274,47 +284,55 @@ class MicrosoftEngine implements TtsEngine {
           stopwatch.stop();
           AppLogger.info(
             '微软合成完成 [${voice.split('-').first}] ${stopwatch.elapsedMilliseconds}ms '
-            '${formatFileSize(res.bodyBytes.length)}${useBearer ? ' (Bearer)' : ''}',
+            '${formatFileSize(res.bodyBytes.length)}${attempt > 0 ? ' (retry $attempt)' : ''}',
           );
           return res.bodyBytes;
         }
 
-        if ((res.statusCode == 401 || res.statusCode == 403) && attempt < 2) {
+        if (res.statusCode == 401 || res.statusCode == 403) {
+          // 裸 token 与 Bearer 两种写法各家实现不一致：先刷新再换写法
           AppLogger.debug('微软 ${res.statusCode}，刷新 Token 后重试', 'attempt=$attempt');
           invalidateToken();
-          continue;
+          if (attempt < 2) {
+            await Future<void>.delayed(Duration(milliseconds: 200 * (attempt + 1)));
+            continue;
+          }
+          throw Exception('微软认证失败：HTTP ${res.statusCode}');
         }
-        if (res.statusCode == 429 && attempt < 2) {
-          await Future<void>.delayed(Duration(milliseconds: 600 * (attempt + 1)));
-          continue;
+        if (res.statusCode == 429 || res.statusCode >= 500) {
+          if (attempt < 2) {
+            await Future<void>.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+            continue;
+          }
         }
         AppLogger.error('微软合成失败 [HTTP ${res.statusCode}]', res.body);
         throw Exception('微软合成失败：HTTP ${res.statusCode}');
+      } on Exception catch (e) {
+        // 网络超时 / 连接被重置：重试一次再说
+        if (attempt < 2) {
+          AppLogger.debug('微软请求异常，准备重试', '$e');
+          await Future<void>.delayed(Duration(milliseconds: 500 * (attempt + 1)));
+          continue;
+        }
+        rethrow;
       }
-      throw Exception('微软认证连续失效');
-    } finally {
-      client.close();
     }
+    throw Exception('微软认证连续失效');
   }
 
   @override
   Future<EngineTestResult> test() async {
     final watch = Stopwatch()..start();
     try {
-      invalidateToken();
       final client = await HttpClientFactory.create(route);
-      try {
-        final endpoint = await _endpoint(client);
-        watch.stop();
-        return EngineTestResult(
-          engineName: name,
-          success: true,
-          latencyMs: watch.elapsedMilliseconds,
-          message: '鉴权成功，区域 ${endpoint['region']}',
-        );
-      } finally {
-        client.close();
-      }
+      final endpoint = await _endpoint(client);
+      watch.stop();
+      return EngineTestResult(
+        engineName: name,
+        success: true,
+        latencyMs: watch.elapsedMilliseconds,
+        message: '鉴权成功，区域 ${endpoint['region']}',
+      );
     } catch (e) {
       watch.stop();
       return EngineTestResult(
@@ -341,6 +359,9 @@ class FishEngine implements TtsEngine {
   String get defaultVoice => defaultFishVoiceId;
 
   @override
+  String get audioFormat => config.fishFormat.trim().toLowerCase() == 'wav' ? 'wav' : 'mp3';
+
+  @override
   Future<Uint8List> synthesize({
     required String text,
     required String voice,
@@ -351,59 +372,55 @@ class FishEngine implements TtsEngine {
     }
     final client = await HttpClientFactory.create(config.route, timeout: const Duration(seconds: 20));
     final watch = Stopwatch()..start();
-    try {
-      if (voice.trim().isEmpty) {
-        throw Exception('Fish Audio 未填写发音人 ID');
-      }
-      final body = <String, dynamic>{
-        'text': text,
-        // 发音人只能放在 reference_id；模型版本走请求头 model（Fish 官方要求）
-        'reference_id': voice.trim(),
-        'format': config.fishFormat,
-        'mp3_bitrate': config.bitrate,
-        'latency': config.fishLatency,
-        'prosody': {'speed': speed, 'volume': 0},
-      };
-
-      Future<http.Response> send(String model) {
-        return client
-            .post(
-              Uri.parse('https://api.fish.audio/v1/tts'),
-              headers: {
-                'Authorization': 'Bearer ${config.fishKey.trim()}',
-                'Content-Type': 'application/json',
-                'Accept': 'audio/mpeg',
-                'model': model,
-              },
-              body: jsonEncode(body),
-            )
-            .timeout(const Duration(seconds: 60));
-      }
-
-      var model = config.fishModel.trim().isEmpty ? defaultFishModel : config.fishModel.trim();
-      var res = await send(model);
-
-      // 402：当前模型额度不足。Fish 官方提示可改用免费模型，自动重试一次
-      if (res.statusCode == 402 && model != defaultFishModel) {
-        AppLogger.info('Fish 模型 $model 额度不足，自动改用免费模型 $defaultFishModel 重试');
-        model = defaultFishModel;
-        res = await send(model);
-      }
-
-      if (res.statusCode != 200 || res.bodyBytes.isEmpty) {
-        final msg = _safeBody(res);
-        AppLogger.error('Fish 合成失败 [HTTP ${res.statusCode}]', msg);
-        if (res.statusCode == 402) {
-          throw Exception('Fish 额度不足：当前账号对模型 $model 没有可用额度。可在设置里把模型改成 $defaultFishModel（免费），或到 fish.audio 充值后再用收费模型。服务器原文：$msg');
-        }
-        throw Exception('Fish 合成失败：HTTP ${res.statusCode} $msg');
-      }
-      watch.stop();
-      AppLogger.info('Fish 合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(res.bodyBytes.length)}（model=$model）');
-      return res.bodyBytes;
-    } finally {
-      client.close();
+    if (voice.trim().isEmpty) {
+      throw Exception('Fish Audio 未填写发音人 ID');
     }
+    final body = <String, dynamic>{
+      'text': text,
+      // 发音人只能放在 reference_id；模型版本走请求头 model（Fish 官方要求）
+      'reference_id': voice.trim(),
+      'format': config.fishFormat,
+      'mp3_bitrate': config.bitrate,
+      'latency': config.fishLatency,
+      'prosody': {'speed': speed, 'volume': 0},
+    };
+
+    Future<http.Response> send(String model) {
+      return client
+          .post(
+            Uri.parse('https://api.fish.audio/v1/tts'),
+            headers: {
+              'Authorization': 'Bearer ${config.fishKey.trim()}',
+              'Content-Type': 'application/json',
+              'Accept': 'audio/mpeg',
+              'model': model,
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 60));
+    }
+
+    var model = config.fishModel.trim().isEmpty ? defaultFishModel : config.fishModel.trim();
+    var res = await send(model);
+
+    // 402：当前模型额度不足。Fish 官方提示可改用免费模型，自动重试一次
+    if (res.statusCode == 402 && model != defaultFishModel) {
+      AppLogger.info('Fish 模型 $model 额度不足，自动改用免费模型 $defaultFishModel 重试');
+      model = defaultFishModel;
+      res = await send(model);
+    }
+
+    if (res.statusCode != 200 || res.bodyBytes.isEmpty) {
+      final msg = _safeBody(res);
+      AppLogger.error('Fish 合成失败 [HTTP ${res.statusCode}]', msg);
+      if (res.statusCode == 402) {
+        throw Exception('Fish 额度不足：当前账号对模型 $model 没有可用额度。可在设置里把模型改成 $defaultFishModel（免费），或到 fish.audio 充值后再用收费模型。服务器原文：$msg');
+      }
+      throw Exception('Fish 合成失败：HTTP ${res.statusCode} $msg');
+    }
+    watch.stop();
+    AppLogger.info('Fish 合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(res.bodyBytes.length)}（model=$model）');
+    return res.bodyBytes;
   }
 
   String _safeBody(http.Response res) {
@@ -418,39 +435,31 @@ class FishEngine implements TtsEngine {
   Future<List<Map<String, dynamic>>> fetchModels() async {
     if (config.fishKey.trim().isEmpty) return <Map<String, dynamic>>[];
     final client = await HttpClientFactory.create(config.route);
-    try {
-      final res = await client.get(
-        Uri.parse('https://api.fish.audio/model?page_size=30&page_number=1'),
-        headers: {'Authorization': 'Bearer ${config.fishKey.trim()}'},
-      ).timeout(const Duration(seconds: 20));
-      if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
-      final data = jsonDecode(utf8.decode(res.bodyBytes));
-      final items = asList(data['items'] ?? data['data'] ?? data);
-      return items.map((e) {
-        final m = asMap(e);
-        return {
-          'id': asString(m['_id'] ?? m['id']),
-          'title': asString(m['title'] ?? m['name'], '未命名模型'),
-          'tags': asList(m['tags']).map((e) => asString(e)).join(' / '),
-        };
-      }).toList();
-    } finally {
-      client.close();
-    }
+    final res = await client.get(
+      Uri.parse('https://api.fish.audio/model?page_size=30&page_number=1'),
+      headers: {'Authorization': 'Bearer ${config.fishKey.trim()}'},
+    ).timeout(const Duration(seconds: 20));
+    if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+    final data = asMap(jsonDecode(utf8.decode(res.bodyBytes)));
+    final items = asList(data['items'] ?? data['data'] ?? data);
+    return items.map((e) {
+      final m = asMap(e);
+      return {
+        'id': asString(m['_id'] ?? m['id']),
+        'title': asString(m['title'] ?? m['name'], '未命名模型'),
+        'tags': asList(m['tags']).map((e) => asString(e)).join(' / '),
+      };
+    }).toList();
   }
 
   Future<Map<String, dynamic>> modelInfo(String id) async {
     final client = await HttpClientFactory.create(config.route);
-    try {
-      final res = await client.get(
-        Uri.parse('https://api.fish.audio/model/$id'),
-        headers: {'Authorization': 'Bearer ${config.fishKey.trim()}'},
-      ).timeout(const Duration(seconds: 20));
-      if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
-      return asMap(jsonDecode(utf8.decode(res.bodyBytes)));
-    } finally {
-      client.close();
-    }
+    final res = await client.get(
+      Uri.parse('https://api.fish.audio/model/$id'),
+      headers: {'Authorization': 'Bearer ${config.fishKey.trim()}'},
+    ).timeout(const Duration(seconds: 20));
+    if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
+    return asMap(jsonDecode(utf8.decode(res.bodyBytes)));
   }
 
   @override
@@ -570,13 +579,15 @@ class TemplateRenderer {
     String apiKey = '',
     String format = 'mp3',
     int bitrate = 64,
+    bool jsonBody = true,
   }) {
     final rate = ((speed - 1) * 100).round();
     return {
-      'text': jsonInner(text),
+      // {{text}} 跟随请求体类型：JSON 体需要转义，纯文本体必须原样
+      'text': jsonBody ? jsonInner(text) : text,
       'text_json': jsonEncode(text),
       'text_url': Uri.encodeComponent(text),
-      'voice': jsonInner(voice),
+      'voice': jsonBody ? jsonInner(voice) : voice,
       'speed': speed.toStringAsFixed(2),
       'rate_percent': '$rate',
       'rate_value': rate >= 0 ? '+$rate%' : '$rate%',
@@ -614,74 +625,74 @@ class CustomEngine implements TtsEngine {
       apiKey: config.fishKey,
       format: config.fishFormat,
       bitrate: config.bitrate,
+      jsonBody: req.bodyMode == BodyMode.json,
     );
     final client = await HttpClientFactory.create(config.route,
         timeout: Duration(seconds: math.min(req.timeoutSec, 20)));
     final watch = Stopwatch()..start();
-    try {
-      final url = TemplateRenderer.render(req.url.trim(), vars);
-      final headers = <String, String>{};
-      for (final h in req.headers) {
-        final k = TemplateRenderer.render(h.name, vars).trim();
-        if (k.isEmpty) continue;
-        headers[k] = TemplateRenderer.render(h.value, vars);
-      }
-      final body = TemplateRenderer.render(req.body, vars);
-      final uri = Uri.parse(url);
-      final method = req.method.toUpperCase();
-      final timeout = Duration(seconds: req.timeoutSec.clamp(5, 300));
-
-      http.Response res;
-      switch (method) {
-        case 'GET':
-          res = await client.get(uri, headers: headers).timeout(timeout);
-          break;
-        case 'PUT':
-          res = await client.put(uri, headers: headers, body: body).timeout(timeout);
-          break;
-        default:
-          res = await client.post(uri, headers: headers, body: body).timeout(timeout);
-      }
-
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        final msg = utf8.decode(res.bodyBytes, allowMalformed: true);
-        AppLogger.error('自定义引擎失败 [HTTP ${res.statusCode}]', msg.length > 300 ? msg.substring(0, 300) : msg);
-        throw Exception('HTTP ${res.statusCode} ${msg.length > 120 ? msg.substring(0, 120) : msg}');
-      }
-
-      Uint8List audio;
-      switch (req.responseMode) {
-        case ResponseMode.bytes:
-          audio = res.bodyBytes;
-          break;
-        case ResponseMode.base64Json:
-          final json = jsonDecode(utf8.decode(res.bodyBytes));
-          final field = _dig(json, req.fieldPath);
-          audio = _decodeBase64Field(field);
-          break;
-        case ResponseMode.urlJson:
-          final json = jsonDecode(utf8.decode(res.bodyBytes));
-          final field = asString(_dig(json, req.fieldPath));
-          if (field.isEmpty) throw Exception('响应中找不到音频 URL（字段 ${req.fieldPath}）');
-          final audioRes = await client.get(Uri.parse(field), headers: headers).timeout(timeout);
-          if (audioRes.statusCode != 200) throw Exception('音频下载失败 HTTP ${audioRes.statusCode}');
-          audio = audioRes.bodyBytes;
-          break;
-      }
-      if (audio.isEmpty) throw Exception('响应音频为空');
-      watch.stop();
-      AppLogger.info('自定义引擎合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(audio.length)}');
-      return audio;
-    } finally {
-      client.close();
+    final url = TemplateRenderer.render(req.url.trim(), vars);
+    final headers = <String, String>{};
+    for (final h in req.headers) {
+      final k = TemplateRenderer.render(h.name, vars).trim();
+      if (k.isEmpty) continue;
+      headers[k] = TemplateRenderer.render(h.value, vars);
     }
+    final body = req.bodyMode == BodyMode.none ? '' : TemplateRenderer.render(req.body, vars);
+    final uri = Uri.parse(url);
+    final method = req.method.toUpperCase();
+    final timeout = Duration(seconds: req.timeoutSec.clamp(5, 300).toInt());
+
+    http.Response res;
+    switch (method) {
+      case 'GET':
+        res = await client.get(uri, headers: headers).timeout(timeout);
+        break;
+      case 'PUT':
+        res = await client.put(uri, headers: headers, body: body).timeout(timeout);
+        break;
+      default:
+        res = await client.post(uri, headers: headers, body: body).timeout(timeout);
+    }
+
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      final msg = utf8.decode(res.bodyBytes, allowMalformed: true);
+      AppLogger.error('自定义引擎失败 [HTTP ${res.statusCode}]', msg.length > 300 ? msg.substring(0, 300) : msg);
+      throw Exception('HTTP ${res.statusCode} ${msg.length > 120 ? msg.substring(0, 120) : msg}');
+    }
+
+    Uint8List audio;
+    switch (req.responseMode) {
+      case ResponseMode.bytes:
+        audio = res.bodyBytes;
+        break;
+      case ResponseMode.base64Json:
+        final json = jsonDecode(utf8.decode(res.bodyBytes));
+        final field = _dig(json, req.fieldPath);
+        audio = _decodeBase64Field(field);
+        break;
+      case ResponseMode.urlJson:
+        final json = jsonDecode(utf8.decode(res.bodyBytes));
+        final field = asString(_dig(json, req.fieldPath));
+        if (field.isEmpty) throw Exception('响应中找不到音频 URL（字段 ${req.fieldPath}）');
+        // 音频地址通常不是同一台服务器：不能把 Authorization / api_key 带过去
+        final audioRes = await http
+            .get(Uri.parse(field), headers: const {'Accept': 'audio/*'})
+            .timeout(timeout);
+        if (audioRes.statusCode != 200) throw Exception('音频下载失败 HTTP ${audioRes.statusCode}');
+        audio = audioRes.bodyBytes;
+        break;
+    }
+    if (audio.isEmpty) throw Exception('响应音频为空');
+    watch.stop();
+    AppLogger.info('自定义引擎合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(audio.length)}');
+    return audio;
   }
 
   dynamic _dig(dynamic json, String path) {
     if (path.trim().isEmpty) return json;
     dynamic cur = json;
     for (final rawToken in path.split('.')) {
-      var token = rawToken.trim();
+      final token = rawToken.trim();
       if (token.isEmpty) continue;
       final idxMatch = RegExp(r'^([^\[]+)?\[(\d+)\]$').firstMatch(token);
       if (idxMatch != null) {
@@ -701,7 +712,7 @@ class CustomEngine implements TtsEngine {
         cur = cur[token];
       } else if (cur is List) {
         final i = int.tryParse(token);
-        if (i == null || i >= cur.length) return null;
+        if (i == null || i < 0 || i >= cur.length) return null;
         cur = cur[i];
       } else {
         return null;
@@ -834,7 +845,7 @@ class CurlParser {
 
     // 若响应不像二进制，尝试按 JSON Base64 处理
     var responseMode = ResponseMode.bytes;
-    var fieldPath = 'data';
+    const fieldPath = 'data';
     if (body.toLowerCase().contains('base64')) {
       responseMode = ResponseMode.base64Json;
     }
@@ -926,13 +937,15 @@ class ConnectivityTester {
         EngineTestResult(engineName: '—', success: false, latencyMs: 0, message: '没有可测试的引擎')
       ];
     }
-    final results = await Future.wait(enabled.map((cfg) async {
+    // 逐个测：并发测会把正在朗读的 token 一起打掉，也更容易被限流
+    final results = <EngineTestResult>[];
+    for (final cfg in enabled) {
       try {
-        return await EngineFactory.create(cfg).test();
+        results.add(await EngineFactory.create(cfg).test());
       } catch (e) {
-        return EngineTestResult(engineName: cfg.name, success: false, latencyMs: 0, message: '$e');
+        results.add(EngineTestResult(engineName: cfg.name, success: false, latencyMs: 0, message: '$e'));
       }
-    }));
+    }
     AppLogger.info('连通性测试：${results.map((r) => '${r.engineName}=${r.success}').join(', ')}');
     return results;
   }

@@ -1,58 +1,46 @@
 // ============================================================================
-// parser.dart —— 多格式解析：编码探测 / TXT / Markdown / EPUB / 断句 / 缓存
-// 所有重活都在 Isolate 中执行（decode、解压、切句）
+// parser.dart —— 解析层：EPUB / TXT / MD / DOCX 统一走「全文 + 字符区间」
+// 章节识别：MD 标题级别（#~######、setext）/ TXT 章回体（卷-章-节）/ EPUB 目录
+// 解析与缓存编解码全部在 isolate 里执行，不占用 UI 线程
 // ============================================================================
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:charset/charset.dart';
 import 'package:path/path.dart' as p;
-import 'package:xml/xml.dart';
+import 'package:xml/xml.dart' as xml;
 
 import 'core.dart';
 
 // ────────────────────────────── 数据模型 ──────────────────────────────
 
-class DecodedText {
-  final String text;
-  final String encoding;
-  DecodedText(this.text, this.encoding);
-}
-
-class ChapterRef {
-  String title;
-  int start;
-  int end;
-  int level;
-
-  ChapterRef({required this.title, required this.start, this.end = 0, this.level = 1});
-
-  factory ChapterRef.fromJson(dynamic raw) {
-    final m = asMap(raw);
-    return ChapterRef(
-      title: asString(m['title'], '未命名章节'),
-      start: asInt(m['start']),
-      end: asInt(m['end']),
-      level: asInt(m['level'], 1),
-    );
-  }
-
-  Map<String, dynamic> toJson() => {'title': title, 'start': start, 'end': end, 'level': level};
-}
-
 class Sentence {
+  /// 全文中的起止字符区间（左闭右开）
   final int start;
   final int end;
   final int para;
+
+  /// 运行期从全文切出来的文本；缓存里不存，避免体积翻倍
   final String text;
 
-  const Sentence({required this.start, required this.end, required this.para, required this.text});
+  const Sentence({required this.start, required this.end, required this.para, this.text = ''});
+
+  Sentence withText(String value) => Sentence(start: start, end: end, para: para, text: value);
 
   factory Sentence.fromJson(dynamic raw) {
+    if (raw is List) {
+      return Sentence(
+        start: asInt(raw.isNotEmpty ? raw[0] : 0),
+        end: asInt(raw.length > 1 ? raw[1] : 0),
+        para: asInt(raw.length > 2 ? raw[2] : 0),
+      );
+    }
     final m = asMap(raw);
     return Sentence(
       start: asInt(m['start']),
@@ -62,62 +50,82 @@ class Sentence {
     );
   }
 
+  List<int> toCompact() => [start, end, para];
+
   Map<String, dynamic> toJson() => {'start': start, 'end': end, 'para': para, 'text': text};
 }
 
-class ParsedBook {
-  String id;
-  String title;
-  String format;
-  String sourcePath;
-  String fullText;
-  List<int> paragraphStarts;
-  List<ChapterRef> chapters;
-  List<Sentence> sentences;
-  String ruleSign;
-  String encoding;
+/// 标题提示：只记「标题 + 级别 + 字符偏移」，重新断句时不用重读源文件
+class ChapterHint {
+  final String title;
+  final int level;
+  final int offset;
 
-  /// 临时文本（剪贴板导入）：不写书架、不写断点、不落缓存
-  bool ephemeral;
+  const ChapterHint({required this.title, required this.level, required this.offset});
+
+  factory ChapterHint.fromJson(dynamic raw) {
+    final m = asMap(raw);
+    return ChapterHint(
+      title: asString(m['title']),
+      level: asInt(m['level'], 2),
+      offset: asInt(m['offset']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {'title': title, 'level': level, 'offset': offset};
+}
+
+class ChapterRef {
+  final String title;
+  final int start; // 段落下标
+  final int end; // 段落下标（不含）
+  final int level; // 1=卷/部  2=章/回  3=节
+
+  const ChapterRef({required this.title, required this.start, required this.end, this.level = 2});
+}
+
+class ParsedBook {
+  final String id;
+  final String title;
+  final String format;
+  final String fullText;
+  final String path;
+  final List<Sentence> sentences;
+  final List<int> paragraphStarts;
+  final List<ChapterRef> chapters;
+  final List<ChapterHint> chapterHints;
+  final SentenceRule rule;
+  final String ruleSign;
+  final String fingerprint;
+  final bool cached;
+  final bool ephemeral;
 
   ParsedBook({
     required this.id,
     required this.title,
     required this.format,
-    required this.sourcePath,
     required this.fullText,
+    required this.sentences,
     required this.paragraphStarts,
     required this.chapters,
-    this.sentences = const <Sentence>[],
-    this.ruleSign = '',
-    this.encoding = 'utf-8',
+    this.chapterHints = const <ChapterHint>[],
+    required this.rule,
+    required this.ruleSign,
+    required this.fingerprint,
+    this.path = '',
+    this.cached = false,
     this.ephemeral = false,
   });
 
   int get totalChars => fullText.length;
   int get paragraphCount => paragraphStarts.length;
 
-  String paragraphText(int index) {
-    if (index < 0 || index >= paragraphStarts.length) return '';
-    final start = paragraphStarts[index];
-    final end = index + 1 < paragraphStarts.length ? paragraphStarts[index + 1] : fullText.length;
-    return fullText.substring(start, end).trim();
-  }
-
-  int chapterIndexAt(int offset) {
-    if (chapters.isEmpty) return 0;
-    for (var i = chapters.length - 1; i >= 0; i--) {
-      if (offset >= chapters[i].start) return i;
-    }
-    return 0;
-  }
-
   int sentenceIndexAt(int offset) {
     if (sentences.isEmpty) return 0;
     var lo = 0;
     var hi = sentences.length - 1;
     while (lo < hi) {
-      final mid = (lo + hi + 1) >> 1;
+      final mid = (lo + hi + 1) ~/ 2;
       if (sentences[mid].start <= offset) {
         lo = mid;
       } else {
@@ -127,187 +135,287 @@ class ParsedBook {
     return lo;
   }
 
-  factory ParsedBook.fromJson(dynamic raw) {
+  int charOffsetOf(int index) {
+    if (sentences.isEmpty) return 0;
+    return sentences[index.clamp(0, sentences.length - 1).toInt()].start;
+  }
+
+  int paragraphOfSentence(int index) {
+    if (sentences.isEmpty) return 0;
+    return sentences[index.clamp(0, sentences.length - 1).toInt()].para;
+  }
+
+  int paragraphIndexAtOffset(int offset) => _paragraphIndexAtOffset(offset);
+
+  int chapterIndexAt(int offset) {
+    if (chapters.isEmpty) return -1;
+    final para = _paragraphIndexAtOffset(offset);
+    var best = -1;
+    for (var i = 0; i < chapters.length; i++) {
+      if (chapters[i].start <= para) best = i;
+      if (para >= chapters[i].start && para < chapters[i].end) return i;
+    }
+    return best;
+  }
+
+  int chapterCharStart(int index) {
+    if (chapters.isEmpty) return 0;
+    return _paraOffset(chapters[index.clamp(0, chapters.length - 1).toInt()].start);
+  }
+
+  int chapterCharEnd(int index) {
+    if (chapters.isEmpty) return fullText.length;
+    return _paraOffset(chapters[index.clamp(0, chapters.length - 1).toInt()].end);
+  }
+
+  int _paraOffset(int paraIndex) {
+    if (paragraphStarts.isEmpty) return 0;
+    if (paraIndex >= paragraphStarts.length) return fullText.length;
+    return paragraphStarts[paraIndex];
+  }
+
+  int _paragraphIndexAtOffset(int offset) {
+    if (paragraphStarts.isEmpty) return 0;
+    var lo = 0;
+    var hi = paragraphStarts.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) ~/ 2;
+      if (paragraphStarts[mid] <= offset) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo;
+  }
+
+  Map<String, dynamic> toCacheJson() => {
+        'v': BookCache.schema,
+        'id': id,
+        'title': title,
+        'format': format,
+        'path': path,
+        'fingerprint': fingerprint,
+        'sign': ruleSign,
+        'rule': rule.toJson(),
+        'text': fullText,
+        'paras': paragraphStarts,
+        'hints': chapterHints.map((e) => e.toJson()).toList(),
+        'sent': sentences.map((e) => e.toCompact()).toList(),
+      };
+
+  static ParsedBook fromCacheJson(dynamic raw) {
     final m = asMap(raw);
+    if (asInt(m['v']) != BookCache.schema) throw Exception('缓存版本不匹配');
+    final text = asString(m['text']);
+    if (text.isEmpty) throw Exception('缓存正文为空');
+    final rawSentences = asList(m['sent']);
+    final sentences = <Sentence>[];
+    for (final item in rawSentences) {
+      final s = Sentence.fromJson(item);
+      final a = s.start.clamp(0, text.length).toInt();
+      final b = s.end.clamp(a, text.length).toInt();
+      sentences.add(s.withText(text.substring(a, b)));
+    }
+    final paras = asList(m['paras']).map((e) => asInt(e)).toList();
+    final hints = asList(m['hints']).map((e) => ChapterHint.fromJson(e)).toList();
+    final rule = SentenceRule.fromJson(m['rule']);
     return ParsedBook(
       id: asString(m['id']),
       title: asString(m['title'], '未命名'),
       format: asString(m['format'], 'txt'),
-      sourcePath: asString(m['sourcePath']),
-      fullText: asString(m['fullText']),
-      paragraphStarts: asList(m['paragraphStarts']).map((e) => asInt(e)).toList(),
-      chapters: asList(m['chapters']).map((e) => ChapterRef.fromJson(e)).toList(),
-      sentences: asList(m['sentences']).map((e) => Sentence.fromJson(e)).toList(),
-      ruleSign: asString(m['ruleSign']),
-      encoding: asString(m['encoding'], 'utf-8'),
+      fullText: text,
+      sentences: sentences,
+      paragraphStarts: paras,
+      chapters: buildChapters(hints, paras, text.length),
+      chapterHints: hints,
+      rule: rule,
+      ruleSign: asString(m['sign'], rule.signature),
+      fingerprint: asString(m['fingerprint']),
+      path: asString(m['path']),
+      cached: true,
     );
   }
 
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'title': title,
-        'format': format,
-        'sourcePath': sourcePath,
-        'fullText': fullText,
-        'paragraphStarts': paragraphStarts,
-        'chapters': chapters.map((e) => e.toJson()).toList(),
-        'sentences': sentences.map((e) => e.toJson()).toList(),
-        'ruleSign': ruleSign,
-        'encoding': encoding,
-      };
+  /// 章节提示 → 段落区间（同一段落命中多个标题时保留层级更浅的）
+  static List<ChapterRef> buildChapters(List<ChapterHint> hints, List<int> paras, int textLen) {
+    if (hints.isEmpty || paras.isEmpty) return const <ChapterRef>[];
+    final sorted = List<ChapterHint>.from(hints)..sort((a, b) => a.offset.compareTo(b.offset));
+    final starts = <int>[];
+    final titles = <String>[];
+    final levels = <int>[];
+    for (final h in sorted) {
+      if (h.offset < 0 || h.offset >= textLen) continue;
+      var lo = 0;
+      var hi = paras.length - 1;
+      while (lo < hi) {
+        final mid = (lo + hi + 1) ~/ 2;
+        if (paras[mid] <= h.offset) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (starts.isNotEmpty && starts.last == lo) {
+        if (levels.last > h.level) {
+          titles[titles.length - 1] = h.title;
+          levels[levels.length - 1] = h.level;
+        }
+        continue;
+      }
+      starts.add(lo);
+      titles.add(h.title);
+      levels.add(h.level.clamp(1, 3).toInt());
+    }
+    if (starts.isEmpty) return const <ChapterRef>[];
+    final out = <ChapterRef>[];
+    for (var i = 0; i < starts.length; i++) {
+      out.add(ChapterRef(
+        title: titles[i],
+        start: starts[i],
+        end: i + 1 < starts.length ? starts[i + 1] : paras.length,
+        level: levels[i],
+      ));
+    }
+    return out;
+  }
 }
 
-// ────────────────────────────── 编码探测 ──────────────────────────────
+// ────────────────────────────── 编码识别 ──────────────────────────────
 
-bool _isSpace(int c) => c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x3000 || c == 0xA0;
-
-String _decodeUtf16Bytes(List<int> bytes, bool littleEndian) {
-  final sb = StringBuffer();
-  for (var i = 0; i + 1 < bytes.length; i += 2) {
-    final unit = littleEndian ? (bytes[i] | (bytes[i + 1] << 8)) : ((bytes[i] << 8) | bytes[i + 1]);
-    if (unit == 0 && i > 8) continue;
-    sb.writeCharCode(unit);
+String decodeBytes(Uint8List bytes) {
+  if (bytes.isEmpty) return '';
+  try {
+    return _stripBom(utf8.decode(bytes));
+  } catch (_) {}
+  if (bytes.length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+    try {
+      return utf8.decode(bytes.sublist(3));
+    } catch (_) {}
   }
-  return sb.toString();
-}
-
-DecodedText decodeBytes(List<int> bytes) {
-  if (bytes.isEmpty) return DecodedText('', 'utf-8');
-  final len = bytes.length;
-
-  // 1. BOM
-  if (len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
-    return DecodedText(utf8.decode(bytes.sublist(3), allowMalformed: true), 'utf-8-bom');
+  if (bytes.length >= 2) {
+    if (bytes[0] == 0xFF && bytes[1] == 0xFE) return _decodeUtf16Bytes(bytes, 2, true);
+    if (bytes[0] == 0xFE && bytes[1] == 0xFF) return _decodeUtf16Bytes(bytes, 2, false);
   }
-  if (len >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
-    return DecodedText(_decodeUtf16Bytes(bytes.sublist(2), true), 'utf-16le');
-  }
-  if (len >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
-    return DecodedText(_decodeUtf16Bytes(bytes.sublist(2), false), 'utf-16be');
-  }
-
-  // 2. 无 BOM 的 UTF-16 启发式：ASCII 文本会出现大量 0x00
-  final sample = math.min(len, 4000);
-  if (sample > 200) {
-    var zeroEven = 0;
-    var zeroOdd = 0;
-    for (var i = 0; i < sample; i++) {
+  // 无 BOM 的 UTF-16：看奇偶位的 0x00 分布
+  if (bytes.length > 16) {
+    var evenZero = 0;
+    var oddZero = 0;
+    for (var i = 0; i < math.min(64, bytes.length); i++) {
       if (bytes[i] == 0) {
         if (i.isEven) {
-          zeroEven++;
+          evenZero++;
         } else {
-          zeroOdd++;
+          oddZero++;
         }
       }
     }
-    final half = sample / 2;
-    if (zeroOdd > half * 0.35 && zeroEven < half * 0.05) {
-      return DecodedText(_decodeUtf16Bytes(bytes, true), 'utf-16le(guess)');
-    }
-    if (zeroEven > half * 0.35 && zeroOdd < half * 0.05) {
-      return DecodedText(_decodeUtf16Bytes(bytes, false), 'utf-16be(guess)');
-    }
+    if (oddZero > 12 && evenZero < 4) return _decodeUtf16Bytes(bytes, 0, true);
+    if (evenZero > 12 && oddZero < 4) return _decodeUtf16Bytes(bytes, 0, false);
   }
-
-  // 3. 严格 UTF-8
   try {
-    return DecodedText(utf8.decode(bytes, allowMalformed: false), 'utf-8');
+    return gbk.decode(bytes);
   } catch (_) {}
-
-  // 4. GBK
   try {
-    final text = gbk.decode(bytes);
-    // 少量替换符说明可能是别的编码，但仍可用
-    return DecodedText(text, 'gbk');
-  } catch (e) {
-    AppLogger.debug('GBK 解码失败，回退 latin1', '$e');
-  }
+    return latin1.decode(bytes);
+  } catch (_) {}
+  return utf8.decode(bytes, allowMalformed: true);
+}
 
-  return DecodedText(latin1.decode(bytes, allowInvalid: true), 'latin1');
+String _stripBom(String s) => s.startsWith('\uFEFF') ? s.substring(1) : s;
+
+String _decodeUtf16Bytes(Uint8List bytes, int offset, bool littleEndian) {
+  final codes = <int>[];
+  for (var i = offset; i + 1 < bytes.length; i += 2) {
+    final unit = littleEndian ? (bytes[i] | (bytes[i + 1] << 8)) : ((bytes[i] << 8) | bytes[i + 1]);
+    if (unit == 0 && i > 8) continue;
+    codes.add(unit);
+  }
+  final buf = StringBuffer();
+  for (var i = 0; i < codes.length; i++) {
+    final unit = codes[i];
+    if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < codes.length) {
+      final low = codes[i + 1];
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        buf.writeCharCode(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00));
+        i++;
+        continue;
+      }
+    }
+    buf.writeCharCode(unit);
+  }
+  return _stripBom(buf.toString());
 }
 
 // ────────────────────────────── 断句 ──────────────────────────────
 
-int _paraOf(List<int> starts, int pos) {
-  if (starts.isEmpty) return 0;
-  var lo = 0;
-  var hi = starts.length - 1;
-  while (lo < hi) {
-    final mid = (lo + hi + 1) >> 1;
-    if (starts[mid] <= pos) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return lo;
-}
-
-List<Sentence> splitSentences(String text, List<int> paraStarts, SentenceRule rule) {
+List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRule rule) {
   final out = <Sentence>[];
-  if (text.isEmpty) return out;
-  final n = text.length;
-  final terms = rule.terminators;
+  final terminators = rule.terminators;
   final closers = rule.closers;
-  final maxLen = rule.maxLen;
+  final softBreaks = '，,、：: ';
   final minLen = rule.minLen;
-  final softBreaks = '，,、：: 　';
+  final maxLen = math.max(rule.maxLen, 20);
 
-  var start = 0;
-  var i = 0;
-  var para = 0;
-
-  void emit(int s, int e) {
-    var a = s;
-    var b = e;
-    if (b > n) b = n;
-    while (a < b && _isSpace(text.codeUnitAt(a))) {
-      a++;
+  int paraOf(int offset) {
+    if (paragraphStarts.isEmpty) return 0;
+    var lo = 0;
+    var hi = paragraphStarts.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) ~/ 2;
+      if (paragraphStarts[mid] <= offset) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
     }
-    while (b > a && _isSpace(text.codeUnitAt(b - 1))) {
-      b--;
-    }
-    if (b <= a) return;
-    para = _paraOf(paraStarts, a) > para ? _paraOf(paraStarts, a) : para;
-    out.add(Sentence(start: a, end: b, para: para, text: text.substring(a, b)));
+    return lo;
   }
 
-  while (i < n) {
-    final c = text[i];
-    if (terms.contains(c)) {
+  var start = -1;
+  var i = 0;
+  var lastPara = 0;
+
+  void emit(int a, int b) {
+    final s = _trimLeft(text, a, b);
+    final e = _trimRight(text, a, b);
+    if (e <= s) return;
+    final p = math.max(paraOf(s), lastPara);
+    lastPara = p;
+    out.add(Sentence(start: s, end: e, para: p, text: text.substring(s, e)));
+  }
+
+  while (i < text.length) {
+    final ch = text[i];
+    if (_isWhitespace(ch)) {
+      if (start >= 0) {
+        emit(start, i);
+        start = -1;
+      }
+      i++;
+      continue;
+    }
+    if (start < 0) start = i;
+
+    if (terminators.contains(ch)) {
       var e = i + 1;
-      while (e < n && closers.contains(text[e])) {
+      while (e < text.length &&
+          (terminators.contains(text[e]) || closers.contains(text[e]) || text[e] == '"' || text[e] == '\'')) {
         e++;
       }
       if (rule.mergeShort && e - start < minLen) {
-        // 太短，继续累积（但遇换行就断开）
-        if (e < n && (text[e] == '\n' || text[e] == '\r')) {
-          emit(start, e);
-          start = e;
-          i = e;
-          continue;
-        }
         i = e;
         continue;
       }
       emit(start, e);
-      start = e;
+      start = -1;
       i = e;
       continue;
     }
-    if (c == '\n' || c == '\r') {
-      if (start < i) emit(start, i);
-      var e = i + 1;
-      while (e < n && (text[e] == '\n' || text[e] == '\r')) {
-        e++;
-      }
-      start = e;
-      i = e;
-      continue;
-    }
+
     if (i - start >= maxLen) {
+      final floor = start + maxLen ~/ 3;
       var cut = -1;
-      final floor = start + (maxLen ~/ 3);
       for (var k = i; k > floor; k--) {
         if (softBreaks.contains(text[k])) {
           cut = k + 1;
@@ -316,794 +424,934 @@ List<Sentence> splitSentences(String text, List<int> paraStarts, SentenceRule ru
       }
       if (cut > start) {
         emit(start, cut);
-        start = cut;
+        start = -1;
         i = cut;
         continue;
       }
       emit(start, i);
-      start = i;
+      start = -1;
       continue;
     }
     i++;
   }
-  if (start < n) emit(start, n);
+  if (start >= 0) emit(start, text.length);
   return out;
 }
 
-// ────────────────────────────── TXT / Markdown ──────────────────────────────
-
-final List<RegExp> _chapterPatterns = [
-  RegExp(r'^\s{0,6}第[0-9零一二三四五六七八九十百千万两〇]{1,10}[章节回卷篇部集幕]\s*[、.:：]?\s*.{0,40}$'),
-  RegExp(r'^\s{0,6}Chapter\s+[0-9IVXLCivxlc]+[.:：]?\s*.{0,40}$', caseSensitive: false),
-  RegExp(r'^\s{0,6}(序章|序言|楔子|引子|前言|后记|尾声|终章|番外)[\s、.:：]?.{0,30}$'),
-  RegExp(r'^\s{0,6}(Prologue|Epilogue)\b.{0,40}$', caseSensitive: false),
-];
-
-class _ChapterHit {
-  final String title;
-  final int level;
-  _ChapterHit(this.title, this.level);
+bool _isWhitespace(String ch) {
+  final code = ch.codeUnitAt(0);
+  return code == 0x20 || code == 0x09 || code == 0x0A || code == 0x0D || code == 0x3000 || code == 0xA0;
 }
 
-_ChapterHit? _detectHeading(String line, {bool markdown = false}) {
-  final t = line.trim();
-  if (t.length > 60) return null;
+int _trimLeft(String text, int a, int b) {
+  var s = a;
+  while (s < b && _isWhitespace(text[s])) {
+    s++;
+  }
+  return s;
+}
+
+int _trimRight(String text, int a, int b) {
+  var e = b;
+  while (e > a && _isWhitespace(text[e - 1])) {
+    e--;
+  }
+  return e;
+}
+
+// ────────────────────────────── 标题识别 ──────────────────────────────
+
+class HeadingHit {
+  final String title;
+  final int level;
+  const HeadingHit(this.title, this.level);
+}
+
+final RegExp _reVolume = RegExp(r'^(正文\s*)?第\s*[一二三四五六七八九十百千零〇0-9]+\s*[卷部篇](\s|$|[：:、.．]).*$');
+final RegExp _reChapter = RegExp(r'^(正文\s*)?第\s*[一二三四五六七八九十百千零〇0-9]+\s*[章回](\s|$|[：:、.．]).*$');
+final RegExp _reSection = RegExp(r'^(正文\s*)?第\s*[一二三四五六七八九十百千零〇0-9]+\s*[节幕集](\s|$|[：:、.．]).*$');
+final RegExp _reChapterWord = RegExp(r'^(chapter|part)\s+[0-9ivxlcdm]+.*$', caseSensitive: false);
+final RegExp _reSpecial = RegExp(
+  r'^(序章|序言|楔子|引子|前言|序|后记|尾声|终章|大结局|番外[一二三四五六七八九十0-9]*|附录[一二三四五六七八九十0-9]*|作者的话|内容简介|简介)$',
+);
+final RegExp _reMdHeading = RegExp(r'^(#{1,6})\s+(.*)$');
+
+HeadingHit? detectHeading(String rawLine, {bool markdown = false}) {
+  final line = rawLine.trim();
+  if (line.isEmpty || line.length > 60) return null;
+
   if (markdown) {
-    final m = RegExp(r'^(#{1,6})\s+(.+)$').firstMatch(t);
+    final m = _reMdHeading.firstMatch(line);
     if (m != null) {
-      return _ChapterHit(m.group(2)!.trim(), m.group(1)!.length);
+      final title = _stripInlineMarkdown(m.group(2) ?? '').trim();
+      if (title.isEmpty) return null;
+      return HeadingHit(title, m.group(1)!.length.clamp(1, 3).toInt());
     }
   }
-  for (final re in _chapterPatterns) {
-    if (re.hasMatch(t)) {
-      var level = 1;
-      if (RegExp(r'[章节回卷篇部集幕]').hasMatch(t)) {
-        if (RegExp(r'第[0-9零一二三四五六七八九十百千万两〇]{1,10}[卷部集]').hasMatch(t)) {
-          level = 1;
-        } else if (RegExp(r'第[0-9零一二三四五六七八九十百千万两〇]{1,10}[章节回篇]').hasMatch(t)) {
-          level = 2;
-        } else if (RegExp(r'第[0-9零一二三四五六七八九十百千万两〇]{1,10}[节幕]').hasMatch(t)) {
-          level = 3;
-        }
-      }
-      return _ChapterHit(t, level);
-    }
-  }
+  final plain = _stripInlineMarkdown(line).trim();
+  if (plain.isEmpty) return null;
+  // 以句号收尾的短行更像正文，不当标题
+  if (_endsWithTerminator(plain) && !_reSpecial.hasMatch(plain)) return null;
+
+  if (_reVolume.hasMatch(plain)) return HeadingHit(plain, 1);
+  if (_reChapter.hasMatch(plain)) return HeadingHit(plain, 2);
+  if (_reSection.hasMatch(plain)) return HeadingHit(plain, 3);
+  if (_reChapterWord.hasMatch(plain)) return HeadingHit(plain, 2);
+  if (_reSpecial.hasMatch(plain)) return HeadingHit(plain, 2);
   return null;
 }
 
-String _stripMarkdownInline(String line) {
-  var s = line;
-  s = s.replaceAll(RegExp(r'^#{1,6}\s+'), '');
+bool _endsWithTerminator(String line) {
+  if (line.isEmpty) return false;
+  const tail = '。！？!?；;…，,、：:';
+  return tail.contains(line[line.length - 1]);
+}
+
+String _stripInlineMarkdown(String text) {
+  var s = text;
+  s = s.replaceAll(RegExp(r'^\s{0,3}>\s?'), '');
+  s = s.replaceAll(RegExp(r'^\s{0,3}[-*+]\s+'), '');
+  s = s.replaceAll(RegExp(r'^\s{0,3}\d+[.)]\s+'), '');
   s = s.replaceAll(RegExp(r'!\[[^\]]*\]\([^)]*\)'), '');
-  s = s.replaceAll(RegExp(r'\[([^\]]+)\]\([^)]*\)'), r'$1');
-  s = s.replaceAll(RegExp(r'`{1,3}'), '');
-  s = s.replaceAll(RegExp(r'(\*\*|__)(.*?)\1'), r'$2');
-  s = s.replaceAll(RegExp(r'(\*|_)(.*?)\1'), r'$2');
-  s = s.replaceAll(RegExp(r'^\s*>+\s*'), '');
-  s = s.replaceAll(RegExp(r'^\s*[-*+]\s+'), '');
-  s = s.replaceAll(RegExp(r'^\s*\d+\.\s+'), '');
-  s = s.replaceAll(RegExp(r'^\s*[-=]{3,}\s*$'), '');
+  s = s.replaceAll(RegExp(r'\[([^\]]*)\]\([^)]*\)'), r'$1');
+  s = s.replaceAll(RegExp(r'`+'), '');
+  s = s.replaceAll(RegExp(r'<[^>]+>'), '');
+  s = s.replaceAll(RegExp(r'\*\*|__|~~'), '');
   return s.trim();
 }
 
-ParsedBook _parsePlainText({
-  required String id,
-  required String title,
-  required String format,
-  required String sourcePath,
-  required String rawText,
-  required SentenceRule rule,
-  required String encoding,
-}) {
-  final text = rawText.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-  final paras = <String>[];
-  final chapters = <ChapterRef>[];
-  final isMd = format.toLowerCase() == 'md' || format.toLowerCase() == 'markdown';
+// ────────────────────────────── 文本解析（TXT / MD） ──────────────────────────────
 
-  for (final rawLine in text.split('\n')) {
-    var line = rawLine;
-    if (isMd) {
-      line = _stripMarkdownInline(line);
-    } else {
-      line = line.replaceAll(RegExp(r'[\u0000-\u0008\u000B\u000C\u000E-\u001F]'), '');
-    }
-    if (line.trim().isEmpty) {
-      continue;
-    }
-    final hit = _detectHeading(rawLine, markdown: isMd);
-    if (hit != null && !isMd) {
-      chapters.add(ChapterRef(title: hit.title, start: paras.length, level: hit.level));
-    } else if (hit != null && isMd) {
-      chapters.add(ChapterRef(title: hit.title, start: paras.length, level: hit.level));
-    }
-    paras.add(line.trim());
-  }
+class TextParseResult {
+  final String text;
+  final List<int> paragraphStarts;
+  final List<ChapterHint> hints;
 
-  // 拼装全文，paragraphStarts 记录每段在全文中的起点
+  TextParseResult(this.text, this.paragraphStarts, this.hints);
+}
+
+TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool markdown}) {
   final buf = StringBuffer();
   final starts = <int>[];
-  for (final para in paras) {
-    starts.add(buf.length);
-    buf.write(para);
-    buf.write('\n');
-  }
-  final full = buf.toString();
+  final hints = <ChapterHint>[];
 
-  // 章节 start/end 用字符偏移表示
-  final chapterList = <ChapterRef>[];
-  for (final c in chapters) {
-    if (c.start >= starts.length) continue;
-    chapterList.add(ChapterRef(
-      title: c.title,
-      start: starts[c.start],
-      level: c.level,
-    ));
+  void addParagraph(String text) {
+    final t = text.trim();
+    if (t.isEmpty) return;
+    if (starts.isNotEmpty) buf.write('\n');
+    starts.add(buf.length);
+    buf.write(t);
   }
-  if (chapterList.isEmpty && paras.length > 30) {
-    // 没有可识别标题时，按段落切出伪章节，保证大纲可用
-    final chunk = (paras.length / 120).ceil().clamp(20, 400);
-    for (var p = 0; p < paras.length; p += chunk) {
-      final head = paras[p].length > 18 ? '${paras[p].substring(0, 18)}…' : paras[p];
-      chapterList.add(ChapterRef(
-        title: '第 ${chapterList.length + 1} 节 · $head',
-        start: starts[p],
-        level: 1,
-      ));
+
+  final lines = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  final pending = StringBuffer();
+  var inCode = false;
+  var inFront = false;
+  var frontDone = !markdown;
+
+  void flushPending() {
+    if (pending.isEmpty) return;
+    addParagraph(pending.toString());
+    pending.clear();
+  }
+
+  for (var i = 0; i < lines.length; i++) {
+    final rawLine = lines[i];
+    final line = rawLine.trim();
+
+    // YAML front matter：首个非空行是 --- 就一直跳到下一个 ---
+    if (!frontDone) {
+      if (line.isEmpty) continue;
+      if (line == '---') {
+        inFront = true;
+        frontDone = true;
+        continue;
+      }
+      frontDone = true;
+    }
+    if (inFront) {
+      if (line == '---') inFront = false;
+      continue;
+    }
+
+    if (markdown && line.startsWith('```')) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+
+    if (line.isEmpty) {
+      flushPending();
+      continue;
+    }
+
+    // setext 标题：文字 + ===/--- 下划线
+    if (markdown && i + 1 < lines.length) {
+      final next = lines[i + 1].trim();
+      if (next.length >= 2 && RegExp(r'^[=\-]{2,}$').hasMatch(next) && !_isMarkdownBlockStart(rawLine)) {
+        flushPending();
+        final title = _stripInlineMarkdown(line);
+        if (title.isNotEmpty) {
+          addParagraph(title);
+          hints.add(ChapterHint(title: title, level: next.startsWith('=') ? 1 : 2, offset: starts.last));
+        }
+        i++;
+        continue;
+      }
+    }
+
+    final hit = detectHeading(rawLine, markdown: markdown);
+    if (hit != null) {
+      flushPending();
+      addParagraph(hit.title);
+      hints.add(ChapterHint(title: hit.title, level: hit.level, offset: starts.last));
+      continue;
+    }
+
+    // 表格分隔线
+    if (line.startsWith('|') && RegExp(r'^\|[\s:\-|]+\|?$').hasMatch(line)) continue;
+
+    final cleaned = markdown ? _stripInlineMarkdown(line) : line;
+    if (cleaned.isEmpty) continue;
+
+    if (pending.isEmpty) {
+      pending.write(cleaned);
+      continue;
+    }
+
+    final prev = pending.toString();
+    final isBlockStart = markdown && _isMarkdownBlockStart(rawLine);
+    // 没有终止符且两行都不算短 → 认为是同一个段落的硬换行，接上
+    final bool continued = markdown
+        ? (!isBlockStart && !_endsWithTerminator(prev))
+        : (!_endsWithTerminator(prev) && prev.length > 12 && cleaned.length > 8);
+    if (continued) {
+      pending.write(_joinText(prev, cleaned));
+    } else {
+      flushPending();
+      pending.write(cleaned);
     }
   }
-  if (chapterList.isEmpty) {
-    chapterList.add(ChapterRef(title: title, start: 0, level: 1));
-  }
-  chapterList.sort((a, b) => a.start.compareTo(b.start));
-  for (var i = 0; i < chapterList.length; i++) {
-    chapterList[i].end = i + 1 < chapterList.length ? chapterList[i + 1].start : full.length;
-  }
+  flushPending();
 
-  final sentences = splitSentences(full, starts, rule);
-  return ParsedBook(
-    id: id,
-    title: title,
-    format: format,
-    sourcePath: sourcePath,
-    fullText: full,
-    paragraphStarts: starts,
-    chapters: chapterList,
-    sentences: sentences,
-    ruleSign: rule.signature,
-    encoding: encoding,
-  );
+  return TextParseResult(buf.toString(), starts, hints);
+}
+
+bool _isMarkdownBlockStart(String rawLine) {
+  final t = rawLine.trimLeft();
+  if (t.startsWith('- ') || t.startsWith('* ') || t.startsWith('+ ')) return true;
+  if (t.startsWith('>') || t.startsWith('|') || t.startsWith('#')) return true;
+  return RegExp(r'^\d+[.)]\s').hasMatch(t);
+}
+
+String _joinText(String prev, String next) {
+  if (prev.isEmpty) return next;
+  final last = prev.codeUnitAt(prev.length - 1);
+  final first = next.codeUnitAt(0);
+  final asciiLast = last >= 0x30 && last <= 0x7A && last != 0x5F;
+  final asciiFirst = first >= 0x30 && first <= 0x7A && first != 0x5F;
+  if (asciiLast && asciiFirst) return '$prev $next';
+  return '$prev$next';
 }
 
 // ────────────────────────────── EPUB ──────────────────────────────
 
-const Set<String> _blockTags = {
-  'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'ul', 'ol',
-  'blockquote', 'section', 'article', 'aside', 'header', 'footer', 'nav',
-  'td', 'th', 'tr', 'table', 'figure', 'figcaption', 'dd', 'dt', 'pre',
-  'hr', 'br', 'body',
-};
-
-String _cleanText(String input) => input.replaceAll(RegExp(r'[\u0000-\u0008\u000B\u000C\u000E-\u001F]'), '');
-
-/// 把单个 XHTML 拆成「段落文本 + 段落在该项内的起点 + id 锚点偏移」
 class _XhtmlExtractor {
   final StringBuffer _full = StringBuffer();
   final StringBuffer _cur = StringBuffer();
-  final List<int> paraStarts = <int>[];
-  final Map<String, int> anchorOffsets = <String, int>{};
-  int _base = 0;
+  final int baseOffset;
+  final List<int> paraStarts = [];
+  final List<ChapterHint> headings = [];
+  final Map<String, int> anchors = {};
 
-  void walk(XmlNode node) {
-    if (node is XmlText) {
+  int _headingLevel = 0;
+  bool _headingOpen = false;
+  bool _lastWasHeading = false;
+
+  _XhtmlExtractor(this.baseOffset);
+
+  int get offsetNow => baseOffset + _full.length + _cur.length;
+
+  void _flush() {
+    final text = _cur.toString().trim();
+    _cur.clear();
+    if (text.isEmpty) {
+      _lastWasHeading = false;
+      _headingLevel = 0;
+      return;
+    }
+    final start = baseOffset + _full.length;
+    paraStarts.add(start);
+    _full.write(text);
+    _full.write('\n');
+    if (_lastWasHeading) {
+      headings.add(ChapterHint(title: text, level: _headingLevel.clamp(1, 3).toInt(), offset: start));
+    }
+    _lastWasHeading = false;
+    _headingLevel = 0;
+  }
+
+  void walk(xml.XmlNode node) {
+    if (node is xml.XmlText) {
       final raw = node.value;
-      if (raw.trim().isEmpty) return;
-      _cur.write(_cleanText(raw.replaceAll(RegExp(r'\s+'), ' ')));
+      if (raw.isEmpty) return;
+      _cur.write(raw.replaceAll(RegExp(r'[\r\n\t]+'), ' '));
       return;
     }
-    if (node is XmlElement) {
-      final tag = node.name.local.toLowerCase();
-      if (tag == 'script' || tag == 'style' || tag == 'head' || tag == 'title') return;
-      if (tag == 'br') {
-        _flush();
-        return;
-      }
-      if (tag == 'img') {
-        _flush();
-        return;
-      }
-      final isBlock = _blockTags.contains(tag);
-      if (isBlock) _flush();
-      final id = node.getAttribute('id');
-      if (id != null && id.trim().isNotEmpty) {
-        anchorOffsets.putIfAbsent(id.trim(), () => _base + _full.length + _cur.length);
-      }
+    if (node is! xml.XmlElement) return;
+
+    final tag = node.name.local.toLowerCase();
+    if (tag == 'script' || tag == 'style') return;
+
+    // 目录锚点：给每个带 id 的元素打点
+    final id = node.getAttribute('id');
+    if (id != null && id.isNotEmpty) {
+      anchors.putIfAbsent(id, () => offsetNow);
+    }
+
+    final headingMatch = RegExp(r'^h([1-6])$').firstMatch(tag);
+    if (headingMatch != null) {
+      _flush();
+      _headingLevel = int.tryParse(headingMatch.group(1) ?? '2') ?? 2;
+      _lastWasHeading = true;
+      _headingOpen = true;
       for (final child in node.children) {
         walk(child);
       }
-      if (isBlock) _flush();
+      _headingOpen = false;
+      _flush();
       return;
     }
-    if (node is XmlDocument) {
+
+    if (tag == 'br') {
+      _flush();
+      return;
+    }
+
+    const blockTags = {
+      'p', 'div', 'li', 'section', 'article', 'blockquote', 'tr', 'td', 'dd', 'dt', 'title', 'hgroup'
+    };
+    if (blockTags.contains(tag)) {
+      _flush();
       for (final child in node.children) {
         walk(child);
       }
+      _flush();
       return;
     }
+
     for (final child in node.children) {
       walk(child);
     }
-  }
-
-  void _flush() {
-    final text = _cur.toString().replaceAll(RegExp(r'[ \t]+'), ' ').trim();
-    _cur.clear();
-    if (text.isEmpty) return;
-    paraStarts.add(_full.length);
-    _full.write(text);
-    _full.write('\n');
   }
 
   String get text {
     _flush();
     return _full.toString();
   }
-
-  int get baseOffset => _base;
-
-  set baseOffset(int v) => _base = v;
 }
 
-class _TocNode {
-  String title;
-  String href;
-  int level;
-  List<_TocNode> children = <_TocNode>[];
-  _TocNode({required this.title, required this.href, this.level = 1});
+class _TocEntry {
+  final String title;
+  final String href; // 'chapter.xhtml#sec1' 或 'chapter.xhtml'
+  final int level;
+  const _TocEntry(this.title, this.href, this.level);
 }
 
 class _EpubParser {
-  late Archive _archive;
-  late Map<String, ArchiveFile> _files;
-  String _opfPath = '';
-  String _opfDir = '';
-  final Map<String, String> _manifestHref = <String, String>{};
-  final Map<String, String> _manifestType = <String, String>{};
-  final Map<String, String> _manifestProps = <String, String>{};
-  final List<String> _spineIds = <String>[];
-  final Map<String, int> _fileBase = <String, int>{};
+  final Archive archive;
+  final Map<String, String> manifestHref = {}; // id -> 已解析路径
+  final Map<String, Map<String, dynamic>> manifestAttrs = {};
+  final List<String> spine = [];
+  final List<_TocEntry> toc = [];
+  final Map<String, int> anchorOffsets = {}; // 'path#frag' -> 全局偏移
+  final Map<String, int> fileBase = {}; // path -> 全局偏移
+  String opfDir = '';
 
-  ParsedBook parse(List<int> bytes, String sourcePath, String fallbackTitle, SentenceRule rule) {
-    _archive = ZipDecoder().decodeBytes(bytes, verify: false);
-    _files = <String, ArchiveFile>{};
-    for (final f in _archive.files) {
-      if (!f.isFile) continue;
-      final name = f.name.replaceAll('\\', '/');
-      _files[name] = f;
-    }
+  _EpubParser(Uint8List bytes) : archive = ZipDecoder().decodeBytes(bytes, verify: false);
 
-    _readContainer();
-    _readOpf();
-
-    final full = StringBuffer();
-    final starts = <int>[];
-    final chapters = <ChapterRef>[];
-    final anchors = <String, int>{};
-    final spineTitles = <String, String>{};
-
-    for (var i = 0; i < _spineIds.length; i++) {
-      final idref = _spineIds[i];
-      final href = _manifestHref[idref];
-      if (href == null) continue;
-      final type = _manifestType[idref] ?? '';
-      if (!type.contains('html') && !type.contains('xml')) continue;
-      final path = _resolve(_opfDir, href);
-      final file = _files[path] ?? _files[path.toLowerCase()];
-      if (file == null) {
-        AppLogger.debug('EPUB 条目缺失: $path');
-        continue;
-      }
-      final xhtml = utf8.decode(_content(file), allowMalformed: true);
-      _fileBase.putIfAbsent(path, () => full.length);
-      final extractor = _XhtmlExtractor()..baseOffset = full.length;
-      try {
-        extractor.walk(XmlDocument.parse(xhtml));
-      } catch (e) {
-        // 解析失败用正则兜底
-        extractor.walk(XmlDocument.parse('<body><p>${_stripTags(xhtml)}</p></body>'));
-        AppLogger.debug('XHTML 解析失败，已降级: $path', '$e');
-      }
-      var text = extractor.text;
-      if (text.isEmpty) continue;
-      for (final ps in extractor.paraStarts) {
-        starts.add(full.length + ps);
-      }
-      for (final entry in extractor.anchorOffsets.entries) {
-        anchors.putIfAbsent('$path#${entry.key}', () => entry.value);
-      }
-      full.write(text);
-      // 记录该项的标题（取第一个 h1-h3 或文件名），用于无目录时的兜底
-      spineTitles[path] = _guessItemTitle(text, path);
+  ArchiveFile? _find(String path) {
+    for (final f in archive.files) {
+      if (f.name.toLowerCase() == path.toLowerCase()) return f;
     }
-
-    // 目录
-    final toc = _readToc();
-    if (toc.isNotEmpty) {
-      for (final node in toc) {
-        _flattenToc(node, chapters, anchors, 0);
-      }
-    }
-    chapters.sort((a, b) => a.start.compareTo(b.start));
-    // 去掉重复与非法偏移
-    final cleaned = <ChapterRef>[];
-    for (final c in chapters) {
-      if (c.start < 0 || c.start > full.length) continue;
-      if (cleaned.isNotEmpty && (c.start - cleaned.last.start).abs() < 2) {
-        continue;
-      }
-      cleaned.add(c);
-    }
-    if (cleaned.isEmpty) {
-      var cursor = 0;
-      for (final ps in starts) {
-        if (ps > cursor) {
-          final t = full.toString().substring(ps, math.min(ps + 20, full.length)).trim();
-          cleaned.add(ChapterRef(title: t.isEmpty ? '正文' : t, start: ps, level: 1));
-          cursor = ps;
-        }
-      }
-    }
-    if (cleaned.isEmpty) {
-      cleaned.add(ChapterRef(title: fallbackTitle, start: 0, level: 1));
-    }
-    for (var i = 0; i < cleaned.length; i++) {
-      cleaned[i].end = i + 1 < cleaned.length ? cleaned[i + 1].start : full.length;
-    }
-
-    final text = full.toString();
-    return ParsedBook(
-      id: '',
-      title: fallbackTitle,
-      format: 'epub',
-      sourcePath: sourcePath,
-      fullText: text,
-      paragraphStarts: starts,
-      chapters: cleaned,
-      sentences: splitSentences(text, starts, rule),
-      ruleSign: rule.signature,
-      encoding: 'utf-8',
-    );
+    return null;
   }
 
-  String _guessItemTitle(String text, String path) {
-    final firstLine = text.split('\n').firstWhere((e) => e.trim().isNotEmpty, orElse: () => '');
-    if (firstLine.trim().length >= 2 && firstLine.trim().length <= 40) return firstLine.trim();
-    return p.url.basenameWithoutExtension(path);
-  }
-
-  void _flattenToc(_TocNode node, List<ChapterRef> out, Map<String, int> anchors, int depth) {
-    final href = node.href;
-    if (href.isNotEmpty) {
-      final hash = href.indexOf('#');
-      final rawPath = hash >= 0 ? href.substring(0, hash) : href;
-      final frag = hash >= 0 ? href.substring(hash + 1) : '';
-      var filePath = rawPath.isEmpty ? _opfDir : _resolve(_opfDir, rawPath);
-      if (rawPath.isEmpty && _spineIds.isNotEmpty) {
-        final firstHref = _manifestHref[_spineIds.first];
-        if (firstHref != null) filePath = _resolve(_opfDir, firstHref);
-      }
-      final key = frag.isNotEmpty ? '$filePath#$frag' : null;
-      int? offset = key != null ? anchors[key] : null;
-      if (offset == null) {
-        // 找该文件下最近的锚点；仍找不到就退回该文件起点
-        offset = _nearestAnchor(filePath, anchors);
-      }
-      offset ??= _fileBase[filePath];
-      if (offset != null) {
-        out.add(ChapterRef(
-          title: node.title.isEmpty ? '未命名' : node.title,
-          start: offset,
-          level: node.level > 0 ? node.level : depth + 1,
-        ));
-      }
-    }
-    for (final child in node.children) {
-      _flattenToc(child, out, anchors, depth + 1);
-    }
-  }
-
-  int? _nearestAnchor(String path, Map<String, int> anchors) {
-    int? best;
-    for (final entry in anchors.entries) {
-      if (entry.key.startsWith('$path#')) {
-        if (best == null || entry.value < best) best = entry.value;
-      }
-    }
-    return best;
-  }
-
-  List<_TocNode> _readToc() {
-    // EPUB3 NAV
-    for (final entry in _manifestProps.entries) {
-      if (entry.value.contains('nav')) {
-        final href = _manifestHref[entry.key];
-        if (href == null) continue;
-        final path = _resolve(_opfDir, href);
-        final file = _files[path];
-        if (file == null) continue;
-        try {
-          final doc = XmlDocument.parse(utf8.decode(_content(file), allowMalformed: true));
-          final navs = doc.findAllElements('nav');
-          XmlElement? tocNav;
-          for (final nav in navs) {
-            final typeAttr = nav.attributes
-                .where((a) => a.name.local == 'type')
-                .map((a) => a.value)
-                .join(' ');
-            if (typeAttr.contains('toc')) {
-              tocNav = nav;
-              break;
-            }
-          }
-          tocNav ??= navs.isEmpty ? null : navs.first;
-          if (tocNav != null) {
-            final ol = tocNav.findAllElements('ol').isEmpty ? null : tocNav.findAllElements('ol').first;
-            if (ol != null) {
-              final list = _parseNavList(ol, path, 1);
-              if (list.isNotEmpty) return list;
-            }
-          }
-        } catch (e) {
-          AppLogger.debug('NAV 目录解析失败', '$e');
-        }
-      }
-    }
-
-    // EPUB2 NCX
-    for (final entry in _manifestType.entries) {
-      if (entry.value.contains('dtbncx') || entry.value.contains('ncx')) {
-        final href = _manifestHref[entry.key];
-        if (href == null) continue;
-        final path = _resolve(_opfDir, href);
-        final file = _files[path];
-        if (file == null) continue;
-        try {
-          final doc = XmlDocument.parse(utf8.decode(_content(file), allowMalformed: true));
-          final map = doc.findAllElements('navMap');
-          if (map.isEmpty) continue;
-          final nodes = <_TocNode>[];
-          for (final np in map.first.findElements('navPoint')) {
-            final n = _parseNavPoint(np, path, 1);
-            if (n != null) nodes.add(n);
-          }
-          if (nodes.isNotEmpty) return nodes;
-        } catch (e) {
-          AppLogger.debug('NCX 目录解析失败', '$e');
-        }
-      }
-    }
-    return const <_TocNode>[];
-  }
-
-  List<_TocNode> _parseNavList(XmlElement ol, String basePath, int level) {
-    final nodes = <_TocNode>[];
-    for (final li in ol.findElements('li')) {
-      final a = li.findElements('a').isEmpty ? null : li.findElements('a').first;
-      final title = a?.innerText.trim() ?? '';
-      final href = a?.getAttribute('href') ?? '';
-      final node = _TocNode(title: title, href: href, level: level);
-      final sub = li.findElements('ol');
-      if (sub.isNotEmpty) {
-        node.children = _parseNavList(sub.first, basePath, level + 1);
-      }
-      if (title.isNotEmpty || node.children.isNotEmpty) nodes.add(node);
-    }
-    return nodes;
-  }
-
-  _TocNode? _parseNavPoint(XmlElement np, String basePath, int level) {
-    final label = np.findElements('navLabel').isEmpty ? '' : np.findElements('navLabel').first.innerText.trim();
-    final content = np.findElements('content').isEmpty ? null : np.findElements('content').first;
-    final href = content?.getAttribute('src') ?? '';
-    final node = _TocNode(title: label, href: href, level: level);
-    for (final child in np.findElements('navPoint')) {
-      final c = _parseNavPoint(child, basePath, level + 1);
-      if (c != null) node.children.add(c);
-    }
-    if (label.isEmpty && node.children.isEmpty) return null;
-    return node;
-  }
-
-  void _readContainer() {
-    final file = _files['META-INF/container.xml'] ?? _files['meta-inf/container.xml'];
-    if (file == null) throw const FormatException('EPUB 缺少 container.xml');
-    final doc = XmlDocument.parse(utf8.decode(_content(file), allowMalformed: true));
-    final rootfiles = doc.findAllElements('rootfile');
-    if (rootfiles.isEmpty) throw const FormatException('EPUB 缺少 rootfile');
-    _opfPath = rootfiles.first.getAttribute('full-path') ?? '';
-    _opfDir = p.url.dirname(_opfPath);
-    if (_opfDir == '.') _opfDir = '';
-  }
-
-  void _readOpf() {
-    final file = _files[_opfPath];
-    if (file == null) throw FormatException('EPUB 缺少 OPF: $_opfPath');
-    final doc = XmlDocument.parse(utf8.decode(_content(file), allowMalformed: true));
-    for (final item in doc.findAllElements('item')) {
-      final id = item.getAttribute('id') ?? '';
-      if (id.isEmpty) continue;
-      _manifestHref[id] = item.getAttribute('href') ?? '';
-      _manifestType[id] = (item.getAttribute('media-type') ?? '').toLowerCase();
-      _manifestProps[id] = (item.getAttribute('properties') ?? '').toLowerCase();
-    }
-    final spine = doc.findAllElements('spine');
-    if (spine.isEmpty) throw const FormatException('EPUB 缺少 spine');
-    for (final itemref in spine.first.findElements('itemref')) {
-      final linear = (itemref.getAttribute('linear') ?? 'yes').toLowerCase();
-      if (linear == 'no') continue;
-      final idref = itemref.getAttribute('idref');
-      if (idref != null && idref.isNotEmpty) _spineIds.add(idref);
-    }
+  bool _isAudioPath(String href) {
+    final lower = href.toLowerCase();
+    return lower.endsWith('.mp3') ||
+        lower.endsWith('.m4a') ||
+        lower.endsWith('.wav') ||
+        lower.endsWith('.ogg') ||
+        lower.endsWith('.flac');
   }
 
   String _resolve(String dir, String href) {
-    var h = href;
-    try {
-      h = Uri.decodeComponent(h);
-    } catch (_) {}
-    final hash = h.indexOf('#');
-    if (hash >= 0) h = h.substring(0, hash);
-    final joined = dir.isEmpty ? h : p.url.join(dir, h);
-    return p.url.normalize(joined).replaceFirst(RegExp(r'^\./'), '');
+    final h = href.split('#').first.trim();
+    final joined = p.url.join(dir, Uri.decodeFull(h));
+    final normalized = p.url.normalize(joined);
+    return normalized.startsWith('/') ? normalized.substring(1) : normalized;
   }
 
-  List<int> _content(ArchiveFile f) {
-    final c = f.content;
-    if (c is List<int>) return c;
-    if (c is List) return c.cast<int>();
-    return const <int>[];
+  ParsedBook parse(SentenceRule rule, String id, String title, String fingerprint) {
+    String? opfPath;
+    for (final file in archive.files) {
+      if (file.isFile && file.name.toLowerCase().endsWith('.opf')) {
+        opfPath = file.name;
+        break;
+      }
+    }
+    if (opfPath == null) throw Exception('EPUB 缺少 OPF 文件（不是有效的 EPUB）');
+    opfDir = p.url.dirname(opfPath);
+    final opfFile = archive.file(opfPath);
+    if (opfFile == null) throw Exception('OPF 读取失败');
+    final root = xml.XmlDocument.parse(decodeBytes(opfFile.content)).rootElement;
+
+    String? coverId;
+    for (final meta in root.findAllElements('meta')) {
+      if (meta.getAttribute('name') == 'cover') coverId = meta.getAttribute('content');
+    }
+
+    for (final item in root.findAllElements('item')) {
+      final mid = item.getAttribute('id') ?? '';
+      final href = item.getAttribute('href') ?? '';
+      if (mid.isEmpty || href.isEmpty) continue;
+      manifestHref[mid] = _resolve(opfDir, href);
+      manifestAttrs[mid] = {
+        'properties': item.getAttribute('properties') ?? '',
+        'media-type': item.getAttribute('media-type') ?? '',
+      };
+      if (mid == coverId) {
+        // 封面只记录，不参与朗读
+      }
+    }
+
+    final spineNodes = root.findAllElements('itemref');
+    for (final ref in spineNodes) {
+      final idref = ref.getAttribute('idref');
+      if (idref == null || idref.isEmpty) continue;
+      final href = manifestHref[idref];
+      if (href == null) continue;
+      if (_isAudioPath(href)) continue;
+      if (!spine.contains(href)) spine.add(href);
+    }
+    if (spine.isEmpty) throw Exception('EPUB spine 为空，无法定位正文');
+
+    _readToc(root);
+
+    final buffer = StringBuffer();
+    final paraStarts = <int>[];
+    final docHeadings = <ChapterHint>[];
+    final tocTitlesByFile = <String, String>{};
+    for (final entry in toc) {
+      final path = entry.href.split('#').first;
+      tocTitlesByFile.putIfAbsent(path, () => entry.title);
+    }
+
+    for (final path in spine) {
+      final file = _find(path);
+      if (file == null) continue;
+      final base = buffer.length;
+      fileBase[path] = base;
+      final extractor = _XhtmlExtractor(base);
+      final xhtml = decodeBytes(file.content);
+      try {
+        extractor.walk(xml.XmlDocument.parse(xhtml));
+      } catch (e) {
+        // 违例 XHTML 不能拖垮整本书：清洗 + 转义后再兜底一次
+        AppLogger.debug('XHTML 解析失败，转纯文本兜底', '$path :: $e');
+        try {
+          final plain = _escapeXml(_stripTags(xhtml));
+          extractor.walk(xml.XmlDocument.parse('<body><p>$plain</p></body>'));
+        } catch (e2) {
+          AppLogger.debug('兜底解析依旧失败，跳过该文件', '$path :: $e2');
+          continue;
+        }
+      }
+      final textOut = extractor.text;
+      for (final ps in extractor.paraStarts) {
+        paraStarts.add(base + ps);
+      }
+      for (final h in extractor.headings) {
+        docHeadings.add(ChapterHint(title: h.title, level: h.level, offset: h.offset));
+      }
+      for (final a in extractor.anchors.entries) {
+        anchorOffsets.putIfAbsent('$path#${a.key}', () => a.value);
+      }
+      buffer.write(textOut);
+      if (textOut.isNotEmpty && !textOut.endsWith('\n')) buffer.write('\n');
+    }
+
+    final text = buffer.toString();
+    if (text.trim().isEmpty) throw Exception('EPUB 正文为空（可能全是图片）');
+
+    final hints = _collectHints(docHeadings, tocTitlesByFile);
+    final sentences = splitSentences(text, paraStarts, rule);
+
+    return ParsedBook(
+      id: id,
+      title: title,
+      format: 'epub',
+      fullText: text,
+      sentences: sentences,
+      paragraphStarts: paraStarts,
+      chapters: ParsedBook.buildChapters(hints, paraStarts, text.length),
+      chapterHints: hints,
+      rule: rule,
+      ruleSign: rule.signature,
+      fingerprint: fingerprint,
+    );
+  }
+
+  /// 本文档标题 > 目录 > 每个 XHTML 一刀，保证大纲不会空
+  List<ChapterHint> _collectHints(List<ChapterHint> docHeadings, Map<String, String> tocTitlesByFile) {
+    final result = <ChapterHint>[];
+    if (toc.isNotEmpty) {
+      for (final entry in toc) {
+        final path = entry.href.split('#').first;
+        final frag = entry.href.contains('#') ? entry.href.split('#').last : '';
+        var offset = -1;
+        if (frag.isNotEmpty) offset = anchorOffsets['$path#$frag'] ?? -1;
+        if (offset < 0) offset = anchorOffsets[path] ?? fileBase[path] ?? -1;
+        if (offset < 0) continue;
+        result.add(ChapterHint(title: entry.title, level: entry.level.clamp(1, 3).toInt(), offset: offset));
+      }
+    }
+    if (result.length < 2 && docHeadings.length >= 2) {
+      result
+        ..clear()
+        ..addAll(docHeadings);
+    }
+    if (result.isEmpty) {
+      for (final path in spine) {
+        final base = fileBase[path];
+        if (base == null) continue;
+        final title = tocTitlesByFile[path] ?? p.url.basenameWithoutExtension(path);
+        result.add(ChapterHint(title: title, level: 2, offset: base));
+      }
+    }
+    return result;
+  }
+
+  void _readToc(xml.XmlElement root) {
+    String? navPath;
+    String? ncxPath;
+    for (final entry in manifestAttrs.entries) {
+      final attrs = entry.value;
+      if (asString(attrs['properties']).contains('nav')) navPath = manifestHref[entry.key];
+      if (asString(attrs['media-type']).contains('ncx')) ncxPath = manifestHref[entry.key];
+    }
+    if (navPath != null) _parseNav(navPath);
+    if (toc.isEmpty && ncxPath != null) _parseNcx(ncxPath);
+  }
+
+  void _parseNav(String path) {
+    final file = _find(path);
+    if (file == null) return;
+    xml.XmlElement? tocNav;
+    try {
+      final doc = xml.XmlDocument.parse(decodeBytes(file.content));
+      for (final nav in doc.findAllElements('nav')) {
+        final isToc = nav.attributes.any((a) =>
+            a.name.local == 'type' && a.value.toLowerCase().split(RegExp(r'\s+')).contains('toc'));
+        if (isToc) {
+          tocNav = nav;
+          break;
+        }
+      }
+    } catch (e) {
+      AppLogger.debug('导航目录解析失败', '$e');
+      return;
+    }
+    if (tocNav == null) return;
+    final dir = p.url.dirname(path);
+    for (final listChild in tocNav.children) {
+      if (listChild is xml.XmlElement && _walkNav(listChild, dir, 1)) break;
+    }
+  }
+
+  bool _walkNav(xml.XmlElement element, String dir, int level) {
+    final tag = element.name.local.toLowerCase();
+    if (tag == 'a') {
+      final href = element.getAttribute('href');
+      final title = element.innerText.trim();
+      if (href != null && title.isNotEmpty) {
+        final resolved = _resolve(dir, href);
+        final full = href.contains('#') ? '$resolved#${href.split('#').last}' : resolved;
+        toc.add(_TocEntry(title, full, level.clamp(1, 3).toInt()));
+      }
+      return false;
+    }
+    for (final child in element.children) {
+      if (child is xml.XmlElement) {
+        if (_walkNav(child, dir, level)) return true;
+      }
+    }
+    return false;
+  }
+
+  void _parseNcx(String path) {
+    final file = _find(path);
+    if (file == null) return;
+    try {
+      final doc = xml.XmlDocument.parse(decodeBytes(file.content));
+      final dir = p.url.dirname(path);
+      for (final nav in doc.findAllElements('navPoint')) {
+        final texts = nav.findElements('text');
+        final contents = nav.findElements('content');
+        if (texts.isEmpty || contents.isEmpty) continue;
+        final label = texts.first.innerText.trim();
+        final src = contents.first.getAttribute('src');
+        if (label.isEmpty || src == null) continue;
+        final resolved = _resolve(dir, src);
+        final full = src.contains('#') ? '$resolved#${src.split('#').last}' : resolved;
+        toc.add(_TocEntry(label, full, 2));
+      }
+    } catch (e) {
+      AppLogger.debug('NCX 解析失败', '$e');
+    }
   }
 }
 
-String _stripTags(String html) {
-  var s = html;
-  s = s.replaceAll(RegExp(r'<script[\s\S]*?</script>', caseSensitive: false), ' ');
-  s = s.replaceAll(RegExp(r'<style[\s\S]*?</style>', caseSensitive: false), ' ');
-  s = s.replaceAll(RegExp(r'<[^>]+>'), ' ');
+String _escapeXml(String text) => text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+
+String _stripTags(String xhtml) {
+  var s = xhtml
+      .replaceAll(RegExp(r'<(script|style)[\s\S]*?</\1>', caseSensitive: false), ' ')
+      .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+      .replaceAll(RegExp(r'</(p|div|h[1-6]|li|tr|blockquote|section)>', caseSensitive: false), '\n\n')
+      .replaceAll(RegExp(r'<[^>]+>'), ' ');
   s = s
       .replaceAll('&nbsp;', ' ')
-      .replaceAll('&amp;', '&')
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
-      .replaceAll('&#39;', "'");
-  return s.replaceAll(RegExp(r'\s+'), ' ').trim();
+      .replaceAll('&#39;', "'")
+      .replaceAll('&amp;', '&');
+  return s;
 }
 
-// ────────────────────────────── 解析调度 ──────────────────────────────
+// ────────────────────────────── DOCX ──────────────────────────────
 
-class ParseInput {
-  final String path;
-  final String title;
-  final String format;
-  final List<int>? bytes;
-  final String id;
-  final SentenceRule rule;
+class _DocxParser {
+  ParsedBook parse(Uint8List bytes, SentenceRule rule, String id, String title, String fingerprint) {
+    final archive = ZipDecoder().decodeBytes(bytes, verify: false);
+    final file = archive.file('word/document.xml');
+    if (file == null) throw Exception('DOCX 缺少 word/document.xml');
+    final doc = xml.XmlDocument.parse(utf8.decode(file.content));
+    final buf = StringBuffer();
+    final paraStarts = <int>[];
+    final hints = <ChapterHint>[];
 
-  ParseInput({
-    required this.path,
-    required this.title,
-    required this.format,
-    required this.id,
-    required this.rule,
-    this.bytes,
-  });
-}
+    for (final para in doc.findAllElements('p')) {
+      final sb = StringBuffer();
+      var styleLevel = 0;
+      for (final child in para.descendants.whereType<xml.XmlElement>()) {
+        switch (child.name.local) {
+          case 't':
+            sb.write(child.innerText);
+            break;
+          case 'br':
+            sb.write('\n');
+            break;
+          case 'pStyle':
+            final v = child.getAttribute('val') ?? '';
+            final m = RegExp(r'(?:Heading|标题)\s*(\d)', caseSensitive: false).firstMatch(v);
+            if (m != null) styleLevel = int.tryParse(m.group(1) ?? '') ?? 0;
+            break;
+          case 'outlineLvl':
+            final v = asInt(child.getAttribute('val'), 9);
+            if (v < 9) styleLevel = v + 1;
+            break;
+        }
+      }
+      final t = sb.toString().trim();
+      if (t.isEmpty) continue;
+      if (buf.isNotEmpty) buf.write('\n');
+      paraStarts.add(buf.length);
+      buf.write(t);
+      final hit = styleLevel > 0 ? HeadingHit(t, styleLevel.clamp(1, 3).toInt()) : detectHeading(t);
+      if (hit != null) {
+        hints.add(ChapterHint(title: hit.title, level: hit.level, offset: paraStarts.last));
+      }
+    }
 
-ParsedBook parseBookSync(ParseInput input) {
-  final lower = input.format.toLowerCase();
-  if (lower == 'epub') {
-    final bytes = input.bytes ?? File(input.path).readAsBytesSync();
-    final book = _EpubParser().parse(bytes, input.path, input.title, input.rule);
-    book.id = input.id;
-    return book;
+    final text = buf.toString();
+    return ParsedBook(
+      id: id,
+      title: title,
+      format: 'docx',
+      fullText: text,
+      sentences: splitSentences(text, paraStarts, rule),
+      paragraphStarts: paraStarts,
+      chapters: ParsedBook.buildChapters(hints, paraStarts, text.length),
+      chapterHints: hints,
+      rule: rule,
+      ruleSign: rule.signature,
+      fingerprint: fingerprint,
+    );
   }
-  final bytes = input.bytes ?? File(input.path).readAsBytesSync();
-  final decoded = decodeBytes(bytes);
-  return _parsePlainText(
-    id: input.id,
-    title: input.title,
-    format: lower == 'md' || lower == 'markdown' ? 'md' : 'txt',
-    sourcePath: input.path,
-    rawText: decoded.text,
-    rule: input.rule,
-    encoding: decoded.encoding,
-  );
 }
 
-ParsedBook resegmentSync(String fullText, List<int> paragraphStarts, SentenceRule rule) {
-  final sentences = splitSentences(fullText, paragraphStarts, rule);
-  return ParsedBook(
-    id: '',
-    title: '',
-    format: 'txt',
-    sourcePath: '',
-    fullText: fullText,
-    paragraphStarts: paragraphStarts,
-    chapters: const <ChapterRef>[],
-    sentences: sentences,
-    ruleSign: rule.signature,
-  );
-}
-
-// ────────────────────────────── JSON 磁盘缓存（LRU 5 本） ──────────────────────────────
+// ────────────────────────────── 缓存 ──────────────────────────────
 
 class BookCache {
-  static const int maxBooks = 5;
+  static const int schema = 2;
+  static const int maxBooks = 6;
+  static const int maxTotalBytes = 120 * 1024 * 1024;
 
-  static File _file(String id) => File(p.join(AppPaths.cacheBooks.path, '$id.json'));
+  static File fileOf(String id) => File(p.join(AppPaths.cacheBooks.path, '$id.json'));
 
-  static Future<List<Map<String, dynamic>>> readIndex() async {
+  static List<Map<String, dynamic>> readIndex() {
     try {
       final f = AppPaths.cacheIndex;
       if (!f.existsSync()) return <Map<String, dynamic>>[];
-      final raw = jsonDecode(await f.readAsString());
-      return asList(raw).map((e) => asMap(e)).toList();
+      return asList(jsonDecode(f.readAsStringSync())).map((e) => asMap(e)).toList();
     } catch (_) {
       return <Map<String, dynamic>>[];
     }
   }
 
-  static Future<void> _writeIndex(List<Map<String, dynamic>> items) async {
-    final f = AppPaths.cacheIndex;
-    if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
-    await f.writeAsString(jsonEncode(items), flush: true);
-  }
-
-  static Future<void> save(ParsedBook book) async {
+  static int totalBytes() {
     try {
-      final f = _file(book.id);
-      if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
-      final payload = jsonEncode(book.toJson());
-      await f.writeAsString(payload, flush: true);
-      final index = await readIndex();
-      index.removeWhere((e) => asString(e['id']) == book.id);
-      index.add({
-        'id': book.id,
-        'title': book.title,
-        'savedAt': DateTime.now().toIso8601String(),
-        'chars': book.totalChars,
-        'size': payload.length,
-      });
-      await _evict(index);
-    } catch (e, st) {
-      AppLogger.error('书籍缓存写入失败', e, st);
+      var total = 0;
+      for (final f in AppPaths.cacheBooks.listSync().whereType<File>()) {
+        if (f.path.endsWith('.json')) total += f.lengthSync();
+      }
+      return total;
+    } catch (_) {
+      return 0;
     }
   }
 
-  static Future<void> _evict(List<Map<String, dynamic>> index) async {
-    index.sort((a, b) => asString(a['savedAt']).compareTo(asString(b['savedAt'])));
-    while (index.length > maxBooks) {
-      final victim = index.removeAt(0);
-      final id = asString(victim['id']);
+  /// 版本 + 断句规则 + 文件指纹三者一致才算有效缓存
+  static bool isFresh(String id, String ruleSign, String fingerprint) {
+    try {
+      final f = fileOf(id);
+      if (!f.existsSync()) return false;
+      final raf = f.openSync(mode: FileMode.read);
       try {
-        final f = _file(id);
-        if (f.existsSync()) f.deleteSync();
-      } catch (_) {}
-      AppLogger.info('缓存淘汰（LRU）: ${asString(victim['title'])}');
+        final head = raf.readSync(math.min(8192, f.lengthSync()));
+        final text = utf8.decode(head, allowMalformed: true);
+        if (!text.contains('"v":$schema')) return false;
+        if (!text.contains('"sign":"${_esc(ruleSign)}"')) return false;
+        if (fingerprint.isNotEmpty && !text.contains('"fingerprint":"$fingerprint"')) return false;
+        return true;
+      } finally {
+        raf.closeSync();
+      }
+    } catch (_) {
+      return false;
     }
-    await _writeIndex(index);
   }
+
+  static String _esc(String s) => s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
 
   static Future<ParsedBook?> load(String id) async {
+    final f = fileOf(id);
+    if (!f.existsSync()) return null;
     try {
-      final f = _file(id);
-      if (!f.existsSync()) return null;
-      final raw = jsonDecode(await f.readAsString());
-      final book = ParsedBook.fromJson(raw);
-      if (book.fullText.isEmpty) return null;
-      return book;
+      return await Isolate.run(() {
+        final text = f.readAsStringSync();
+        return ParsedBook.fromCacheJson(jsonDecode(text));
+      });
     } catch (e) {
-      AppLogger.debug('缓存读取失败: $id', '$e');
+      AppLogger.debug('缓存读取失败，删除后重新解析', '$id :: $e');
+      try {
+        f.deleteSync();
+      } catch (_) {}
       return null;
     }
   }
 
-  static Future<void> touch(String id) async {
-    final index = await readIndex();
-    for (final e in index) {
-      if (asString(e['id']) == id) e['savedAt'] = DateTime.now().toIso8601String();
+  static Future<void> save(ParsedBook book) async {
+    try {
+      final target = fileOf(book.id);
+      await Isolate.run(() {
+        final json = jsonEncode(book.toCacheJson());
+        target.writeAsStringSync(json, flush: true);
+      });
+      _writeIndex(book, target);
+      _evict();
+    } catch (e) {
+      AppLogger.debug('缓存写入失败', '$e');
     }
-    await _writeIndex(index);
   }
 
-  static Future<void> clear() async {
+  static void _writeIndex(ParsedBook book, File target) {
     try {
-      if (AppPaths.cacheBooks.existsSync()) {
-        for (final f in AppPaths.cacheBooks.listSync().whereType<File>()) {
-          f.deleteSync();
+      final index = readIndex();
+      index.removeWhere((e) => asString(e['id']) == book.id);
+      index.add({
+        'id': book.id,
+        'title': book.title,
+        'format': book.format,
+        'path': book.path,
+        'bytes': target.lengthSync(),
+        'chars': book.totalChars,
+        'savedAt': DateTime.now().toIso8601String(),
+      });
+      AppPaths.cacheIndex.writeAsStringSync(jsonEncode(index), flush: true);
+    } catch (_) {}
+  }
+
+  static void touch(String id) {
+    try {
+      final index = readIndex();
+      for (final item in index) {
+        if (asString(item['id']) == id) item['savedAt'] = DateTime.now().toIso8601String();
+      }
+      AppPaths.cacheIndex.writeAsStringSync(jsonEncode(index), flush: true);
+    } catch (_) {}
+  }
+
+  static void _evict() {
+    try {
+      final index = readIndex();
+      index.sort((a, b) => asString(a['savedAt']).compareTo(asString(b['savedAt'])));
+      var total = totalBytes();
+      while ((index.length > maxBooks || total > maxTotalBytes) && index.isNotEmpty) {
+        final victim = index.removeAt(0);
+        final f = fileOf(asString(victim['id']));
+        try {
+          if (f.existsSync()) {
+            total -= f.lengthSync();
+            f.deleteSync();
+          }
+        } catch (_) {}
+      }
+      AppPaths.cacheIndex.writeAsStringSync(jsonEncode(index), flush: true);
+    } catch (_) {}
+  }
+
+  static int clear() {
+    var removed = 0;
+    try {
+      for (final f in AppPaths.cacheBooks.listSync().whereType<File>()) {
+        if (f.path.endsWith('.json')) {
+          try {
+            f.deleteSync();
+            removed++;
+          } catch (_) {}
         }
       }
-      if (AppPaths.cacheIndex.existsSync()) AppPaths.cacheIndex.deleteSync();
+      final idx = AppPaths.cacheIndex;
+      if (idx.existsSync()) {
+        try {
+          idx.deleteSync();
+        } catch (_) {}
+      }
     } catch (e) {
       AppLogger.error('清理缓存失败', e);
     }
+    return removed;
   }
 }
 
-// ────────────────────────────── 对外入口（Isolate） ──────────────────────────────
+// ────────────────────────────── 解析入口 ──────────────────────────────
 
 class BookParser {
-  /// 打开本地文件：指纹 → 缓存命中 → Isolate 解析 → 落盘
   static Future<ParsedBook> parseFile(String path, SentenceRule rule) async {
+    final id = BookId.ofPath(path);
     final file = File(path);
-    if (!file.existsSync()) throw FileSystemException('文件不存在', path);
+    if (!file.existsSync()) throw Exception('文件不存在：$path');
     final size = file.lengthSync();
-    final id = BookFingerprint.ofFile(path, size);
-    final title = p.basenameWithoutExtension(path);
-    final ext = p.extension(path).replaceFirst('.', '').toLowerCase();
-    final format = ext == 'epub' ? 'epub' : (ext == 'md' || ext == 'markdown' ? 'md' : 'txt');
+    final fingerprint = BookFingerprint.ofFile(path, size);
 
-    final cached = await BookCache.load(id);
-    if (cached != null) {
-      AppLogger.info('命中解析缓存：$title (${formatFileSize(size)})');
-      cached.title = cached.title.isEmpty ? title : cached.title;
-      if (cached.ruleSign != rule.signature) {
-        return resegment(cached, rule, save: true);
+    if (BookCache.isFresh(id, rule.signature, fingerprint)) {
+      final cached = await BookCache.load(id);
+      if (cached != null) {
+        BookCache.touch(id);
+        return cached;
       }
-      await BookCache.touch(id);
-      return cached;
     }
 
-    AppLogger.info('开始解析：$title [$format] ${formatFileSize(size)}');
-    final stopwatch = Stopwatch()..start();
-    final book = await Isolate.run(() => parseBookSync(ParseInput(
-          path: path,
-          title: title,
-          format: format,
-          id: id,
-          rule: rule,
-        )));
-    stopwatch.stop();
-    AppLogger.info(
-      '解析完成：${book.totalChars} 字 / ${book.paragraphCount} 段 / ${book.chapters.length} 章 '
-      '(${book.encoding}, ${stopwatch.elapsedMilliseconds}ms)',
-    );
+    final title = _titleOf(path);
+    final book = await Isolate.run(() => _parseFileSync(path, rule, fingerprint, id, title));
     await BookCache.save(book);
     return book;
   }
 
-  /// 剪贴板临时文本
-  static Future<ParsedBook> parseClipboard(String text, SentenceRule rule) async {
-    final trimmed = text.trim();
-    if (trimmed.isEmpty) throw const FormatException('剪贴板没有可用文本');
-    final id = BookFingerprint.ofText(trimmed);
-    final book = await Isolate.run(() => _parsePlainText(
-          id: id,
-          title: '剪贴板 · ${DateTime.now().month}/${DateTime.now().day} '
-              '${DateTime.now().hour}:${DateTime.now().minute.toString().padLeft(2, '0')}',
-          format: 'clip',
-          sourcePath: 'clipboard://$id',
-          rawText: trimmed,
-          rule: rule,
-          encoding: 'utf-8',
-        ));
-    book.ephemeral = true;
-    AppLogger.info('临时阅读（剪贴板）：${book.totalChars} 字');
-    return book;
+  static ParsedBook parseText(String text, SentenceRule rule, {String title = '剪贴板内容'}) {
+    final result = parsePlainText(text, rule, markdown: false);
+    return ParsedBook(
+      id: BookId.ofText(text),
+      title: title,
+      format: 'clip',
+      fullText: result.text,
+      sentences: splitSentences(result.text, result.paragraphStarts, rule),
+      paragraphStarts: result.paragraphStarts,
+      chapters: ParsedBook.buildChapters(result.hints, result.paragraphStarts, result.text.length),
+      chapterHints: result.hints,
+      rule: rule,
+      ruleSign: rule.signature,
+      fingerprint: BookFingerprint.ofText(text),
+      ephemeral: true,
+    );
   }
 
-  /// 仅重建断句（切换断句规则时使用，不重新解码/解压）
-  static Future<ParsedBook> resegment(ParsedBook book, SentenceRule rule, {bool save = false}) async {
-    final stopwatch = Stopwatch()..start();
-    final sentences = await Isolate.run(
-      () => splitSentences(book.fullText, book.paragraphStarts, rule),
+  /// 只重新断句，不重读源文件（章节提示原样保留）
+  static ParsedBook resegment(ParsedBook book, SentenceRule rule) {
+    return ParsedBook(
+      id: book.id,
+      title: book.title,
+      format: book.format,
+      fullText: book.fullText,
+      sentences: splitSentences(book.fullText, book.paragraphStarts, rule),
+      paragraphStarts: book.paragraphStarts,
+      chapters: book.chapters,
+      chapterHints: book.chapterHints,
+      rule: rule,
+      ruleSign: rule.signature,
+      fingerprint: book.fingerprint,
+      path: book.path,
+      ephemeral: book.ephemeral,
     );
-    book.sentences = sentences;
-    book.ruleSign = rule.signature;
-    stopwatch.stop();
-    AppLogger.info('重新断句：${sentences.length} 句 (${stopwatch.elapsedMilliseconds}ms)');
-    if (save) await BookCache.save(book);
-    return book;
+  }
+
+  static String _titleOf(String path) {
+    final base = p.basenameWithoutExtension(path).trim();
+    if (base.isEmpty) return '未命名';
+    return base.replaceAll(RegExp(r'[_]+'), ' ').replaceAll(RegExp(r'\s{2,}'), ' ').trim();
+  }
+
+  static ParsedBook _parseFileSync(
+    String path,
+    SentenceRule rule,
+    String fingerprint,
+    String id,
+    String title,
+  ) {
+    final ext = p.extension(path).toLowerCase();
+    final bytes = File(path).readAsBytesSync();
+    if (ext == '.epub') {
+      return _EpubParser(bytes).parse(rule, id, title, fingerprint);
+    }
+    if (ext == '.docx') {
+      return _DocxParser().parse(bytes, rule, id, title, fingerprint);
+    }
+    final markdown = ext == '.md' || ext == '.markdown';
+    final text = decodeBytes(bytes);
+    if (text.trim().isEmpty) throw Exception('文件内容为空');
+    final result = parsePlainText(text, rule, markdown: markdown);
+    return ParsedBook(
+      id: id,
+      title: title,
+      format: markdown ? 'md' : 'txt',
+      fullText: result.text,
+      sentences: splitSentences(result.text, result.paragraphStarts, rule),
+      paragraphStarts: result.paragraphStarts,
+      chapters: ParsedBook.buildChapters(result.hints, result.paragraphStarts, result.text.length),
+      chapterHints: result.hints,
+      rule: rule,
+      ruleSign: rule.signature,
+      fingerprint: fingerprint,
+      path: path,
+    );
   }
 }

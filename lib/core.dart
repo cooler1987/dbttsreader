@@ -1,5 +1,5 @@
 // ============================================================================
-// core.dart —— 基础设施层：路径、日志、配置模型、网络路由、指纹、备份
+// core.dart —— 基础设施层：路径、日志、配置模型、网络路由、指纹、连接池、并发闸门
 // 依赖：仅 Flutter / dart:io / crypto / http
 // ============================================================================
 
@@ -44,6 +44,21 @@ class AppPaths {
     for (final d in [logs, cache, cacheBooks, configDir, temp]) {
       if (!d.existsSync()) d.createSync(recursive: true);
     }
+    _sweepTemp();
+  }
+
+  /// 上次异常退出可能遗留的音频管道文件
+  static void _sweepTemp() {
+    try {
+      for (final f in temp.listSync().whereType<File>()) {
+        final name = p.basename(f.path);
+        if (name.endsWith('.mp3') || name.startsWith('single_play_buffer') || name.startsWith('buf_')) {
+          try {
+            f.deleteSync();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   static Future<bool> _writable(Directory dir) async {
@@ -79,13 +94,25 @@ class LogLine {
 
 class AppLogger {
   static LogLevel level = LogLevel.all;
-  /// 每次写日志自增，界面用 ValueListenableBuilder 实时刷新
+
+  /// 界面用 ValueListenableBuilder 刷新；内部做了节流，避免每写一行就重建 UI
   static final ValueNotifier<int> revision = ValueNotifier<int>(0);
+
   static final List<LogLine> _ring = <LogLine>[];
   static final List<String> _pending = <String>[];
   static IOSink? _sink;
   static File? _file;
   static bool _ready = false;
+
+  static const int _maxRing = 1200;
+  static const int _rotateBytes = 4 * 1024 * 1024;
+  static const int _flushEveryLines = 12;
+
+  static int _linesSinceRotate = 0;
+  static int _linesSinceFlush = 0;
+  static Timer? _flushTimer;
+  static bool _revPending = false;
+  static bool _rotating = false;
 
   static Future<void> init() async {
     try {
@@ -93,27 +120,67 @@ class AppLogger {
       _file = f;
       _sink = f.openWrite(mode: FileMode.append);
       _ready = true;
-      for (final line in _pending) {
-        _sink!.write('$line\n');
+      if (_pending.isNotEmpty) {
+        _sink!.write('${_pending.join('\n')}\n');
+        _pending.clear();
       }
-      _pending.clear();
       unawaited(_sink!.flush());
-      _rotateIfNeeded();
+      _startFlushTimer();
     } catch (_) {
       _ready = false;
     }
   }
 
+  static void _startFlushTimer() {
+    _flushTimer?.cancel();
+    _flushTimer = Timer.periodic(const Duration(seconds: 2), (_) => _flush());
+  }
+
   static String _day(DateTime d) =>
       '${d.year}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}';
 
-  static bool _rotating = false;
+  /// 写入是缓冲的：行数攒够或定时器到点才 flush 一次，避免每行一次系统调用
+  static void _flush() {
+    _linesSinceFlush = 0;
+    final s = _sink;
+    if (s == null) return;
+    try {
+      unawaited(s.flush());
+    } catch (_) {}
+  }
+
+  /// 退出前调用：确保最后一批日志落盘
+  static Future<void> flushNow() async {
+    _flushTimer?.cancel();
+    try {
+      await _sink?.flush();
+    } catch (_) {}
+  }
+
+  static Future<void> shutdown() async {
+    try {
+      _flushTimer?.cancel();
+      await _sink?.flush();
+      await _sink?.close();
+    } catch (_) {}
+    _sink = null;
+    _ready = false;
+  }
+
+  static void _signalRevision() {
+    if (_revPending) return;
+    _revPending = true;
+    Timer(const Duration(milliseconds: 260), () {
+      _revPending = false;
+      revision.value = revision.value + 1;
+    });
+  }
 
   static void _rotateIfNeeded() {
     final f = _file;
     if (f == null || _rotating) return;
     try {
-      if (!f.existsSync() || f.lengthSync() <= 4 * 1024 * 1024) return;
+      if (!f.existsSync() || f.lengthSync() <= _rotateBytes) return;
       _rotating = true;
       unawaited(_rotate(f));
     } catch (_) {
@@ -126,11 +193,14 @@ class AppLogger {
       await _sink?.flush();
       await _sink?.close();
       final bak = File('${f.path}.1');
-      if (bak.existsSync()) bak.deleteSync();
+      if (bak.existsSync()) {
+        try {
+          bak.deleteSync();
+        } catch (_) {}
+      }
       f.renameSync(bak.path);
       _sink = File(f.path).openWrite(mode: FileMode.append);
     } catch (_) {
-      // 极端情况（文件句柄被占用）就放弃本次轮转，不影响继续写
       _sink = File(f.path).openWrite(mode: FileMode.append);
     } finally {
       _rotating = false;
@@ -141,16 +211,23 @@ class AppLogger {
     final msg = detail == null || detail.isEmpty ? message : '$message | $detail';
     final line = LogLine(DateTime.now(), lv, msg);
     _ring.add(line);
-    revision.value = revision.value + 1;
-    if (_ring.length > 2000) _ring.removeRange(0, _ring.length - 2000);
+    if (_ring.length > _maxRing) _ring.removeAt(0);
+    _signalRevision();
+
     final lvIndex = (lv == 'E' ? 0 : (lv == 'I' ? 1 : 2));
     final filterIndex = (level == LogLevel.error ? 0 : (level == LogLevel.info ? 1 : 2));
     if (lvIndex > filterIndex) return;
+
     if (_ready && _sink != null) {
       try {
         _sink!.write('${line.text}\n');
-        unawaited(_sink!.flush());
-        if (_ring.length % 200 == 0) _rotateIfNeeded();
+        _linesSinceFlush++;
+        if (_linesSinceFlush >= _flushEveryLines) _flush();
+        _linesSinceRotate++;
+        if (_linesSinceRotate >= 200) {
+          _linesSinceRotate = 0;
+          _rotateIfNeeded();
+        }
       } catch (_) {}
     } else {
       _pending.add(line.text);
@@ -201,6 +278,7 @@ class AppLogger {
   /// 清空内存与当天日志文件，并保留“已清空”提示
   static Future<void> clearAll() async {
     _ring.clear();
+    revision.value = revision.value + 1;
     try {
       await _sink?.flush();
       final f = _file;
@@ -219,7 +297,9 @@ class AppLogger {
       final buf = StringBuffer();
       for (final f in dir.listSync().whereType<File>()) {
         buf.writeln('===== ${p.basename(f.path)} =====');
-        buf.writeln(f.readAsStringSync());
+        try {
+          buf.writeln(f.readAsStringSync());
+        } catch (_) {}
       }
       return buf.toString();
     } catch (e) {
@@ -237,6 +317,20 @@ String formatFileSize(int bytes) {
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
   if (bytes < 1024 * 1024 * 1024) return '${(bytes / 1024 / 1024).toStringAsFixed(2)} MB';
   return '${(bytes / 1024 / 1024 / 1024).toStringAsFixed(2)} GB';
+}
+
+/// 导出文件名用：20261205-1430
+String fileStamp(DateTime t) {
+  String two(int v) => v < 10 ? '0$v' : '$v';
+  return '${t.year}${two(t.month)}${two(t.day)}-${two(t.hour)}${two(t.minute)}';
+}
+
+/// 去掉 Windows 文件名非法字符
+String sanitizeFileName(String name) {
+  var s = name.replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]'), '_');
+  s = s.replaceAll(RegExp(r'_{2,}'), '_').trim();
+  if (s.length > 90) s = s.substring(0, 90).trim();
+  return s.isEmpty ? 'tts_export' : s;
 }
 
 int asInt(dynamic v, [int def = 0]) {
@@ -310,6 +404,38 @@ int blendColor(int fg, int bg, double alpha) {
   return 0xFF000000 | (r.round() << 16) | (g.round() << 8) | b.round();
 }
 
+// ────────────────────────────── 并发闸门 ──────────────────────────────
+
+/// 限制同时进行的合成请求数（正文 1 句 + 预读共用同一个闸门）
+class Semaphore {
+  Semaphore(this.max);
+
+  final int max;
+  int _running = 0;
+  final List<Completer<void>> _waiters = <Completer<void>>[];
+
+  int get running => _running;
+  int get waiting => _waiters.length;
+
+  Future<void> acquire() async {
+    if (_running < max) {
+      _running++;
+      return;
+    }
+    final c = Completer<void>();
+    _waiters.add(c);
+    await c.future;
+  }
+
+  void release() {
+    if (_waiters.isNotEmpty) {
+      _waiters.removeAt(0).complete();
+      return;
+    }
+    if (_running > 0) _running--;
+  }
+}
+
 // ────────────────────────────── 网络路由 ──────────────────────────────
 
 enum RouteMode { direct, system, custom }
@@ -366,6 +492,9 @@ class NetworkRoute {
         return '自定义 $host:$port';
     }
   }
+
+  /// 连接池按此键缓存 client，路由变了自然换新连接
+  String get key => '${mode.name}|$host|$port';
 }
 
 class ProxyResolver {
@@ -388,8 +517,7 @@ class ProxyResolver {
           env['http_proxy'] ??
           env['ALL_PROXY'] ??
           env['all_proxy'];
-      if (value != null && !value.startsWith('http') && value.contains('://')) {
-        // socks 等 dart:io 不支持，直接视为空
+      if (value != null && !value.startsWith('http')) {
         value = '';
       }
     }
@@ -412,7 +540,7 @@ class ProxyResolver {
       for (final line in out.split(RegExp(r'\r?\n'))) {
         if (line.contains('ProxyEnable')) {
           final parts = line.trim().split(RegExp(r'\s{2,}'));
-          enable = parts.isNotEmpty && parts.last.trim() == '0x1';
+          enable = parts.isNotEmpty && parts.last.trim().startsWith('0x1');
         }
         if (line.contains('ProxyServer')) {
           final parts = line.trim().split(RegExp(r'\s{2,}'));
@@ -427,12 +555,25 @@ class ProxyResolver {
     }
   }
 
+  /// 只接受 http 代理（dart:io 的 findProxy 不支持 socks）
   static String? _normalize(String? raw) {
     if (raw == null) return null;
     var v = raw.trim();
     if (v.isEmpty) return null;
-    if (v.contains(';')) v = v.split(';').firstWhere((e) => e.contains('='), orElse: () => v);
-    if (v.contains('=')) v = v.split('=').last;
+    // "http=127.0.0.1:8080;https=127.0.0.1:8080" 取第一条 http/https
+    if (v.contains('=')) {
+      final parts = v.split(';').where((e) => e.contains('=')).toList();
+      String? picked;
+      for (final e in parts) {
+        final k = e.split('=').first.trim().toLowerCase();
+        if (k == 'http' || k == 'https') {
+          picked = e.split('=').last.trim();
+          break;
+        }
+      }
+      if (picked == null) return null; // 只有 socks=，不支持
+      v = picked;
+    }
     v = v.replaceFirst(RegExp(r'^[a-zA-Z]+://'), '');
     v = v.split('/').first;
     if (!v.contains(':')) return null;
@@ -441,13 +582,20 @@ class ProxyResolver {
 }
 
 class HttpClientFactory {
+  static final Map<String, http.Client> _cache = <String, http.Client>{};
+
+  /// 同一个路由复用同一个 client（长连接），不再每合成一句握手一次
   static Future<http.Client> create(
     NetworkRoute route, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
+    final key = '${route.key}|${timeout.inSeconds}';
+    final cached = _cache[key];
+    if (cached != null) return cached;
+
     final io = HttpClient()
       ..connectionTimeout = timeout
-      ..idleTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 60)
       ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TtsReader/1.0';
 
     String? proxy;
@@ -468,14 +616,43 @@ class HttpClientFactory {
     } else {
       io.findProxy = (uri) => 'DIRECT';
     }
-    return IOClient(io);
+    final client = IOClient(io);
+    _cache[key] = client;
+    return client;
+  }
+
+  /// 路由或代理配置变化后调用，丢弃旧连接
+  static void invalidate([NetworkRoute? route]) {
+    if (route == null) {
+      for (final c in _cache.values) {
+        try {
+          c.close();
+        } catch (_) {}
+      }
+      _cache.clear();
+      ProxyResolver._cached = null;
+      return;
+    }
+    final prefix = '${route.key}|';
+    final keys = _cache.keys.where((k) => k.startsWith(prefix)).toList();
+    for (final k in keys) {
+      try {
+        _cache.remove(k)?.close();
+      } catch (_) {}
+    }
   }
 }
 
-// ────────────────────────────── 书籍指纹 ──────────────────────────────
+// ────────────────────────────── 书籍标识 / 指纹 ──────────────────────────────
+
+class BookId {
+  /// 书的主键固定用路径，改内容不会变身份（指纹只用于判断是否需要重新解析）
+  static String ofPath(String path) => md5Hex('path|${path.toLowerCase()}');
+  static String ofText(String text) => md5Hex('text|${text.length}|${md5.convert(utf8.encode(text))}');
+}
 
 class BookFingerprint {
-  /// 文件大小 + 头尾各 4KB 的 MD5，避免整本读取
+  /// 文件大小 + 头尾各 4KB 的 MD5，避免整本读取；用于判断缓存是否过期
   static String ofFile(String path, int size) {
     try {
       final raf = File(path).openSync(mode: FileMode.read);
@@ -780,6 +957,9 @@ class BookEntry {
   String addedAt;
   String lastReadAt;
 
+  /// 打开时的文件指纹，用来判断源文件是否被改过
+  String fingerprint;
+
   BookEntry({
     required this.id,
     required this.title,
@@ -790,6 +970,7 @@ class BookEntry {
     this.charOffset = 0,
     this.addedAt = '',
     this.lastReadAt = '',
+    this.fingerprint = '',
   });
 
   double get progress => totalChars <= 0 ? 0 : (charOffset / totalChars).clamp(0.0, 1.0).toDouble();
@@ -806,6 +987,7 @@ class BookEntry {
       charOffset: asInt(m['charOffset']),
       addedAt: asString(m['addedAt']),
       lastReadAt: asString(m['lastReadAt']),
+      fingerprint: asString(m['fingerprint']),
     );
   }
 
@@ -819,6 +1001,7 @@ class BookEntry {
         'charOffset': charOffset,
         'addedAt': addedAt,
         'lastReadAt': lastReadAt,
+        'fingerprint': fingerprint,
       };
 }
 
@@ -866,7 +1049,7 @@ class Bookmark {
 }
 
 class AppConfig {
-  int version = 4;
+  int version = 5;
 
   List<EngineConfig> engines = <EngineConfig>[];
   String activeEngineId = 'ms';
@@ -885,6 +1068,7 @@ class AppConfig {
 
   bool autoCenter = true;
   bool autoInvertText = true;
+  bool keepSidebarDocked = true;
   double fontSize = 17;
   double lineHeight = 1.75;
 
@@ -937,19 +1121,20 @@ class AppConfig {
   factory AppConfig.fromJson(dynamic raw) {
     final m = asMap(raw);
     final cfg = AppConfig();
-    cfg.version = asInt(m['version'], 4);
+    cfg.version = asInt(m['version'], 5);
     final engines = asList(m['engines']).map((e) => EngineConfig.fromJson(e)).toList();
     if (engines.isNotEmpty) cfg.engines = engines;
     cfg.activeEngineId = asString(m['activeEngineId'], cfg.engines.first.id);
     if (!cfg.engines.any((e) => e.id == cfg.activeEngineId)) {
       cfg.activeEngineId = cfg.engines.first.id;
     }
-    cfg.speed = asDouble(m['speed'], 1.75).clamp(0.75, 2.0).toDouble();
+    cfg.speed = asDouble(m['speed'], 1.75).clamp(0.5, 3.0).toDouble();
     cfg.poolSize = asInt(m['poolSize'], 4).clamp(1, 16).toInt();
     cfg.sentenceGapMs = asInt(m['sentenceGapMs'], 200).clamp(0, 2000).toInt();
     cfg.prefetchDepth = asInt(m['prefetchDepth'], 4).clamp(3, 10).toInt();
     cfg.autoCenter = asBool(m['autoCenter'], true);
     cfg.autoInvertText = asBool(m['autoInvertText'], true);
+    cfg.keepSidebarDocked = asBool(m['keepSidebarDocked'], true);
     cfg.fontSize = asDouble(m['fontSize'], 17).clamp(12, 32).toDouble();
     cfg.lineHeight = asDouble(m['lineHeight'], 1.75).clamp(1.2, 2.6).toDouble();
     cfg.bgColor = m.containsKey('bgColor') ? asInt(m['bgColor'], 0xFFF6F1E7) : 0xFFF6F1E7;
@@ -968,7 +1153,8 @@ class AppConfig {
     cfg.logLevel = asString(m['logLevel'], 'all');
     final hasVoices = m.containsKey('voices');
     cfg.voices = asList(m['voices']).map((e) => VoiceEntry.fromJson(e)).toList();
-    if (!hasVoices) cfg.ensureDefaultVoices();
+    // 空数组也要补默认，否则新装用户会看到“没有发音人”
+    if (!hasVoices || cfg.voices.isEmpty) cfg.ensureDefaultVoices();
     return cfg;
   }
 
@@ -983,6 +1169,7 @@ class AppConfig {
         'voices': voices.map((e) => e.toJson()).toList(),
         'autoCenter': autoCenter,
         'autoInvertText': autoInvertText,
+        'keepSidebarDocked': keepSidebarDocked,
         'fontSize': fontSize,
         'lineHeight': lineHeight,
         'bgColor': bgColor,
@@ -1008,9 +1195,19 @@ class ConfigStore {
   Timer? _debounce;
   bool loaded = false;
 
+  bool _saving = false;
+  bool _dirty = false;
+
   Future<AppConfig> load() async {
     try {
-      final f = AppPaths.configFile;
+      var f = AppPaths.configFile;
+      var bak = File('${f.path}.bak');
+      if (!f.existsSync() && bak.existsSync()) {
+        // 上次写到一半被杀：用备份顶一下
+        try {
+          bak.copySync(f.path);
+        } catch (_) {}
+      }
       if (f.existsSync()) {
         final raw = jsonDecode(await f.readAsString());
         config = AppConfig.fromJson(raw);
@@ -1034,17 +1231,54 @@ class ConfigStore {
 
   void scheduleSave() {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 500), () => saveNow());
+    _debounce = Timer(const Duration(milliseconds: 500), () => unawaited(saveNow()));
   }
 
+  /// 原子写：写 tmp → 旧文件转 bak → tmp 转正 → 删 bak；并发调用合并成一次
   Future<void> saveNow() async {
+    _debounce?.cancel();
+    _debounce = null;
+    if (_saving) {
+      _dirty = true;
+      return;
+    }
+    _saving = true;
+    try {
+      do {
+        _dirty = false;
+        await _writeOnce();
+      } while (_dirty);
+    } finally {
+      _saving = false;
+    }
+  }
+
+  Future<void> _writeOnce() async {
     try {
       final f = AppPaths.configFile;
       if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
       final tmp = File('${f.path}.tmp');
-      await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert(config.toJson()), flush: true);
-      if (f.existsSync()) f.deleteSync();
-      tmp.renameSync(f.path);
+      await tmp.writeAsString(
+        const JsonEncoder.withIndent('  ').convert(config.toJson()),
+        flush: true,
+      );
+      final bak = File('${f.path}.bak');
+      if (bak.existsSync()) {
+        try {
+          bak.deleteSync();
+        } catch (_) {}
+      }
+      if (f.existsSync()) {
+        try {
+          f.renameSync(bak.path);
+        } catch (_) {}
+      }
+      await tmp.rename(f.path);
+      if (bak.existsSync()) {
+        try {
+          bak.deleteSync();
+        } catch (_) {}
+      }
     } catch (e, st) {
       AppLogger.error('配置保存失败', e, st);
     }

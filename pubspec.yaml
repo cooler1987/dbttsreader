@@ -1,7 +1,7 @@
 name: tts_reader
 description: "Win10 绿色版 TTS 朗读器（多格式解析 / 多引擎合成 / 沉浸式阅读）"
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
