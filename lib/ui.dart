@@ -1,8 +1,7 @@
 // ============================================================================
-// ui.dart —— 界面层：吸附式侧栏（书架/大纲/书签）+ 沉浸式正文 + 控制条
-// 搜索精确定位、按区间导出 MP3、引擎与发音人管理
+// ui.dart —— 界面层：阅读记录首页 + 吸附式侧栏（书架/大纲/书签）+ 沉浸式正文
+// 控制条（含音质切换）、搜索精确定位、按区间导出 MP3、引擎与发音人管理
 // ============================================================================
-
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -12,7 +11,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
-
 import 'core.dart';
 import 'engine.dart';
 import 'parser.dart';
@@ -21,20 +19,18 @@ import 'player.dart';
 class HomePage extends StatefulWidget {
   final ReaderController controller;
   const HomePage({super.key, required this.controller});
-
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
   ReaderController get c => widget.controller;
-
   final ItemScrollController _itemScroll = ItemScrollController();
   final ItemPositionsListener _itemPositions = ItemPositionsListener.create();
-  final GlobalKey _outlineCurrentKey = GlobalKey();
+  final ItemScrollController _outlineScroll = ItemScrollController();
   final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   int _initialPara = 0;
-
   Map<int, List<int>> _byPara = <int, List<int>>{};
   String? _bookSign;
   int _lastIndex = -1;
@@ -43,15 +39,19 @@ class _HomePageState extends State<HomePage> {
   int _sideTab = 0;
   bool _sideOpen = true;
   final Set<int> _collapsed = <int>{};
-
+  int _collapseEpoch = 0;
+  String _outlineCacheSign = '';
+  List<_OutlineRow> _outlineRows = <_OutlineRow>[];
   Timer? _searchDebounce;
   List<SearchHit>? _hitSource;
   Map<int, List<List<int>>> _hitRanges = <int, List<List<int>>>{};
   String _hitText = '';
+  String _lastErrorShown = '';
 
   @override
   void initState() {
     super.initState();
+    _sideOpen = c.config.keepSidebarDocked;
     c.addListener(_onChanged);
     _rebuildParagraphs();
   }
@@ -61,8 +61,14 @@ class _HomePageState extends State<HomePage> {
     c.removeListener(_onChanged);
     _searchDebounce?.cancel();
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
+
+  /// 文字色：开关开 → 随背景亮度反转；关 → 用户自选色（旧版这个开关是死的）
+  Color _fg() => c.config.autoInvertText
+      ? Color(contrastTextOn(c.config.bgColor))
+      : Color(c.config.fgColor);
 
   String _signOf() {
     final b = c.book;
@@ -77,25 +83,31 @@ class _HomePageState extends State<HomePage> {
       _rebuildParagraphs();
       _lastChapter = c.player.chapterIndex;
       _searchCtrl.clear();
+      _hitText = '';
     }
     if (c.player.index != _lastIndex) {
       _lastIndex = c.player.index;
       if (c.config.autoCenter) _scrollToCurrent();
     }
-    if (c.player.chapterIndex != _lastChapter) {
-      _lastChapter = c.player.chapterIndex;
+    final chapter = c.player.chapterIndex;
+    if (chapter != _lastChapter) {
+      _lastChapter = chapter;
+      _expandAncestors(chapter);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final ctx = _outlineCurrentKey.currentContext;
-        if (ctx != null) {
-          Scrollable.ensureVisible(ctx, alignment: 0.35, duration: const Duration(milliseconds: 200));
-        }
+        if (mounted) _locateOutline();
       });
     }
     if (!identical(_hitSource, c.searchHits)) {
       _hitSource = null;
       _hitRanges = <int, List<List<int>>>{};
     }
+    if (c.lastError.isNotEmpty && c.lastError != _lastErrorShown) {
+      _lastErrorShown = c.lastError;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _toast('解析失败：${c.lastError}');
+      });
+    }
+    if (c.lastError.isEmpty) _lastErrorShown = '';
     setState(() {});
   }
 
@@ -103,6 +115,8 @@ class _HomePageState extends State<HomePage> {
     _byPara = <int, List<int>>{};
     _hitRanges = <int, List<List<int>>>{};
     _hitSource = null;
+    _outlineCacheSign = '';
+    _outlineRows = <_OutlineRow>[];
     final book = c.book;
     if (book == null) return;
     for (var i = 0; i < book.sentences.length; i++) {
@@ -130,8 +144,6 @@ class _HomePageState extends State<HomePage> {
     return map;
   }
 
-  /// 章节 / 命中 / 播放位置统一走 ItemScrollController：
-  /// 直接按「段落下标」定位，不再靠 GlobalKey + 估算滚动，远距离跳转也不会错行。
   void _jumpToParagraph(int para, {double align = 0.3, bool animate = true}) {
     final book = c.book;
     if (book == null || book.paragraphCount == 0) return;
@@ -153,9 +165,8 @@ class _HomePageState extends State<HomePage> {
     final book = c.book;
     if (book == null || book.sentences.isEmpty) return;
     final para = book.paragraphOfSentence(c.player.index);
-    // 当前段已经在视野里就不动，避免每读一句都重新居中导致画面抖动
-    for (final p in _itemPositions.itemPositions.value) {
-      if (p.index == para) return;
+    for (final pos in _itemPositions.itemPositions.value) {
+      if (pos.index == para) return;
     }
     _jumpToParagraph(para, align: 0.32);
   }
@@ -163,11 +174,27 @@ class _HomePageState extends State<HomePage> {
   void _scrollToHit(SearchHit hit) {
     final book = c.book;
     if (book == null || book.sentences.isEmpty) return;
-    final para = book.paragraphOfSentence(hit.sentence);
-    _jumpToParagraph(para, align: 0.28);
+    _jumpToParagraph(book.paragraphOfSentence(hit.sentence), align: 0.28);
   }
 
-  int? _sentenceAt(Offset local, double width, TextStyle style, List<TextSpan> spans, List<int> idxs) {
+  bool _isWs(String ch) {
+    final u = ch.codeUnitAt(0);
+    return u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D || u == 0x3000 || u == 0xA0;
+  }
+
+  /// 句间空白按原样渲染（换行/Tab 换成空格，长度 1:1，点击映射才不会错位）
+  String _gapText(String raw) =>
+      raw.replaceAll('\n', ' ').replaceAll('\r', ' ').replaceAll('\t', ' ');
+
+  /// 点击映射与渲染同源：渲染的是全文原始区间，所以直接用全局偏移找句子
+  int? _sentenceAt(
+    Offset local,
+    double width,
+    TextStyle style,
+    List<TextSpan> spans,
+    List<int> idxs,
+    int paraStart,
+  ) {
     final painter = TextPainter(
       text: TextSpan(style: style, children: spans),
       textDirection: TextDirection.ltr,
@@ -177,24 +204,20 @@ class _HomePageState extends State<HomePage> {
     final pos = painter.getPositionForOffset(local);
     painter.dispose();
     final book = c.book;
-    if (book == null) return null;
-    var acc = 0;
+    if (book == null || idxs.isEmpty) return null;
+    final global = paraStart + pos.offset;
     for (final i in idxs) {
-      acc += book.sentences[i].text.length;
-      if (pos.offset <= acc) return i;
+      if (global < book.sentences[i].end) return i;
     }
-    return idxs.isEmpty ? null : idxs.last;
+    return idxs.last;
   }
 
   // ── 搜索 ───────────────────────────────────────────────
-
   void _onSearchChanged(String value) {
     _searchDebounce?.cancel();
     _searchDebounce = Timer(const Duration(milliseconds: 220), () {
       final count = c.search(value);
-      setState(() {
-        _hitText = value.trim().isEmpty ? '' : '$count 处';
-      });
+      setState(() => _hitText = value.trim().isEmpty ? '' : '$count 处');
       if (count == 0 && value.trim().isNotEmpty) _toast('没有找到「$value」');
       if (count >= 2000) _toast('结果过多，只保留前 2000 处，请把关键词写长一点');
     });
@@ -209,8 +232,7 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     if (count >= 2000) _toast('结果过多，只保留前 2000 处，请把关键词写长一点');
-    final nearest = c.nearestHitIndex();
-    c.gotoHit(nearest, autoplay: false);
+    c.gotoHit(c.nearestHitIndex(), autoplay: false);
     _afterHit();
   }
 
@@ -258,7 +280,8 @@ class _HomePageState extends State<HomePage> {
                 dense: true,
                 selected: i == c.searchCursor,
                 leading: Text('${i + 1}', style: const TextStyle(fontSize: 11)),
-                title: Text(h.preview, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+                title: Text(h.preview,
+                    maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
                 subtitle: Text('$chapterTitle · 第 ${h.sentence + 1} 句',
                     maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10.5)),
                 onTap: () {
@@ -276,7 +299,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ── 复制 / 提示 ─────────────────────────────────────────
-
   void _toast(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -295,7 +317,7 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _pickFile() async {
     final result = await FilePicker.platform.pickFiles(
-      dialogTitle: '选择 TXT / Markdown / EPUB / DOCX',
+      dialogTitle: '选择 TXT / Markdown / EPUB / DOCX（直接读取原文件，不复制）',
       type: FileType.custom,
       allowedExtensions: ['txt', 'md', 'markdown', 'epub', 'docx'],
       allowMultiple: true,
@@ -318,7 +340,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ── 弹窗入口 ───────────────────────────────────────────
-
   Future<void> _showAddBookmark() async {
     final textCtrl = TextEditingController();
     final note = await showDialog<String>(
@@ -339,10 +360,7 @@ class _HomePageState extends State<HomePage> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, textCtrl.text),
-            child: const Text('保存'),
-          ),
+          FilledButton(onPressed: () => Navigator.pop(ctx, textCtrl.text), child: const Text('保存')),
         ],
       ),
     );
@@ -353,18 +371,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _openSettings() async {
-    await showDialog<void>(
-      context: context,
-      builder: (_) => SettingsDialog(controller: c),
-    );
+    await showDialog<void>(context: context, builder: (_) => SettingsDialog(controller: c));
     if (mounted) setState(() {});
   }
 
   Future<void> _showVoicePicker() async {
-    await showDialog<void>(
-      context: context,
-      builder: (_) => VoicePickerDialog(controller: c),
-    );
+    await showDialog<void>(context: context, builder: (_) => VoicePickerDialog(controller: c));
     if (mounted) setState(() {});
   }
 
@@ -374,12 +386,10 @@ class _HomePageState extends State<HomePage> {
       _toast('先打开一本书');
       return;
     }
-    await showDialog<void>(
-      context: context,
-      builder: (_) => ExportDialog(controller: c),
-    );
+    await showDialog<void>(context: context, builder: (_) => ExportDialog(controller: c));
   }
 
+  /// 语速：拖动只改本地显示，松手才提交（旧版每 tick 重启播放 + 清缓存 + 重新合成）
   void _showSpeedMenu() {
     showDialog<void>(
       context: context,
@@ -399,10 +409,8 @@ class _HomePageState extends State<HomePage> {
                     max: 3.0,
                     divisions: 50,
                     label: '${value.toStringAsFixed(2)}x',
-                    onChanged: (v) {
-                      setLocal(() => value = v);
-                      c.setSpeed(v);
-                    },
+                    onChanged: (v) => setLocal(() => value = v),
+                    onChangeEnd: (v) => c.setSpeed(v),
                   ),
                   Wrap(
                     spacing: 8,
@@ -424,6 +432,47 @@ class _HomePageState extends State<HomePage> {
           ),
         );
       },
+    );
+  }
+
+  /// 音质：默认 64kbps，可选 128kbps
+  void _showBitrateMenu() {
+    final current = normalizeBitrate(c.config.activeEngine?.bitrate ?? 64);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('音质（MP3 码率）'),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final b in audioBitrateChoices)
+                RadioListTile<int>(
+                  dense: true,
+                  value: b,
+                  groupValue: current,
+                  title: Text('$b kbps', style: const TextStyle(fontSize: 13)),
+                  subtitle: Text(b == 64 ? '默认 · 体积更小，语音足够清晰' : '更高码率 · 体积约翻倍',
+                      style: const TextStyle(fontSize: 11)),
+                  onChanged: (v) {
+                    Navigator.pop(ctx);
+                    if (v != null) {
+                      c.setAudioBitrate(v);
+                      _toast('音质已切换为 $v kbps');
+                    }
+                  },
+                ),
+              const Padding(
+                padding: EdgeInsets.only(top: 6),
+                child: Text('对当前引擎生效；导出对话框里可单独指定。',
+                    style: TextStyle(fontSize: 11, color: Colors.black45)),
+              ),
+            ],
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭'))],
+      ),
     );
   }
 
@@ -472,89 +521,133 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  // ── 主构建 ─────────────────────────────────────────────
+  // ── 快捷键 ─────────────────────────────────────────────
+  bool _isTyping() {
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null) return false;
+    if (focus.context?.widget is EditableText) return true;
+    return focus.context?.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
 
+  void _kb(VoidCallback action) {
+    if (_isTyping()) return;
+    action();
+  }
+
+  void _toggleSide() {
+    setState(() {
+      _sideOpen = !_sideOpen;
+      if (!_sideOpen) _sideTab = 0;
+    });
+    c.setSidebarOpen(_sideOpen);
+  }
+
+  // ── 主构建 ─────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
     final bg = Color(c.config.bgColor);
-    return Scaffold(
-      backgroundColor: bg,
-      body: DropTarget(
-        onDragEntered: (_) => setState(() => _dragging = true),
-        onDragExited: (_) => setState(() => _dragging = false),
-        onDragDone: (detail) async {
-          setState(() => _dragging = false);
-          for (final file in detail.files) {
-            final ext = p.extension(file.path).toLowerCase();
-            if (['.txt', '.md', '.markdown', '.epub', '.docx'].contains(ext)) {
-              await c.openPath(file.path);
-            } else {
-              _toast('不支持的格式：$ext');
-            }
-          }
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.space): () => _kb(() {
+              if (c.book != null) c.player.toggle();
+            }),
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _kb(() {
+              if (c.book != null) c.player.previous();
+            }),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () => _kb(() {
+              if (c.book != null) c.player.next();
+            }),
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+          if (c.book != null) _searchFocus.requestFocus();
         },
-        child: Stack(
-          children: [
-            Column(
+        const SingleActivator(LogicalKeyboardKey.keyO, control: true): _pickFile,
+        const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
+          if (c.book != null) _showAddBookmark();
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: bg,
+          body: DropTarget(
+            onDragEntered: (_) => setState(() => _dragging = true),
+            onDragExited: (_) => setState(() => _dragging = false),
+            onDragDone: (detail) async {
+              setState(() => _dragging = false);
+              for (final file in detail.files) {
+                final ext = p.extension(file.path).toLowerCase();
+                if (['.txt', '.md', '.markdown', '.epub', '.docx'].contains(ext)) {
+                  await c.openPath(file.path);
+                } else {
+                  _toast('不支持的格式：$ext');
+                }
+              }
+            },
+            child: Stack(
               children: [
-                _buildTopBar(),
-                if (c.loading) const LinearProgressIndicator(minHeight: 2),
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final narrow = constraints.maxWidth < 900;
-                      return Row(
-                        children: [
-                          if (_sideOpen)
-                            SizedBox(width: narrow ? 232 : 268, child: _buildSidePanel(narrow: narrow)),
-                          if (!_sideOpen) _buildSideRail(),
-                          Expanded(
-                            child: Container(child: _buildReader()),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
+                Column(
+                  children: [
+                    _buildTopBar(),
+                    if (c.loading) const LinearProgressIndicator(minHeight: 2),
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final narrow = constraints.maxWidth < 900;
+                          return Row(
+                            children: [
+                              if (_sideOpen)
+                                SizedBox(width: narrow ? 236 : 280, child: _buildSidePanel(narrow: narrow)),
+                              if (!_sideOpen) _buildSideRail(),
+                              Expanded(child: _buildReader()),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                    if (c.book != null) _buildControlBar(),
+                  ],
                 ),
-                if (c.book != null) _buildControlBar(),
+                if (_dragging)
+                  Positioned.fill(
+                    child: Container(
+                      color: Color(blendColor(c.config.fgColor, c.config.bgColor, 0.25)),
+                      alignment: Alignment.center,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 22),
+                        decoration: BoxDecoration(
+                          color: Color(c.config.bgColor),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: _fg().withAlpha(40)),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.file_download_outlined, size: 40, color: _fg()),
+                            const SizedBox(height: 10),
+                            Text('松手即可打开（直接读取原文件，不复制）',
+                                style: TextStyle(fontSize: 14, color: _fg())),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
-            if (_dragging)
-              Positioned.fill(
-                child: Container(
-                  color: Color(blendColor(c.config.fgColor, c.config.bgColor, 0.25)),
-                  alignment: Alignment.center,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 22),
-                    decoration: BoxDecoration(
-                      color: Color(c.config.bgColor),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: Color(c.config.fgColor).withAlpha(40)),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.file_download_outlined, size: 40, color: Color(c.config.fgColor)),
-                        const SizedBox(height: 10),
-                        Text('松手即可打开', style: TextStyle(fontSize: 15, color: Color(c.config.fgColor))),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-          ],
+          ),
         ),
       ),
     );
   }
 
   // ── 顶栏 ───────────────────────────────────────────────
-
   Widget _buildTopBar() {
-    final fg = Color(contrastTextOn(c.config.bgColor));
+    final fg = _fg();
     final subtle = fg.withAlpha(150);
     final book = c.book;
     final hitCount = c.searchHits.length;
+    final width = MediaQuery.sizeOf(context).width;
+    final narrow = width < 980;
+    final tiny = width < 780;
     return Container(
       height: 52,
       padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -568,44 +661,43 @@ class _HomePageState extends State<HomePage> {
             icon: _sideOpen ? Icons.view_sidebar_outlined : Icons.view_sidebar,
             tooltip: _sideOpen ? '收起侧栏' : '展开侧栏',
             color: subtle,
-            onTap: () => setState(() {
-              _sideOpen = !_sideOpen;
-              if (!_sideOpen) _sideTab = 0;
-            }),
+            onTap: _toggleSide,
           ),
           const SizedBox(width: 2),
           IconButton(
             icon: const Icon(Icons.menu_book_outlined, size: 20),
-            tooltip: '打开文件',
+            tooltip: '打开文件（Ctrl+O）',
             color: subtle,
             onPressed: _pickFile,
           ),
-          IconButton(
-            icon: const Icon(Icons.content_paste_go_outlined, size: 20),
-            tooltip: '读取剪贴板',
-            color: subtle,
-            onPressed: _importClipboard,
-          ),
+          if (!tiny)
+            IconButton(
+              icon: const Icon(Icons.content_paste_go_outlined, size: 20),
+              tooltip: '读取剪贴板',
+              color: subtle,
+              onPressed: _importClipboard,
+            ),
           const SizedBox(width: 6),
           Expanded(
             child: Text(
-              book == null ? 'TTS 朗读器' : book.title,
+              book == null ? 'TTS 朗读器 · 阅读记录' : book.title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: fg.withAlpha(230)),
             ),
           ),
           SizedBox(
-            width: 232,
+            width: narrow ? 168 : 232,
             height: 34,
             child: TextField(
               controller: _searchCtrl,
+              focusNode: _searchFocus,
               onChanged: _onSearchChanged,
               onSubmitted: _searchSubmit,
               style: TextStyle(fontSize: 12.5, color: fg),
               decoration: InputDecoration(
                 isDense: true,
-                hintText: '全文搜索（回车定位）',
+                hintText: narrow ? '搜索（Ctrl+F）' : '全文搜索（回车定位）',
                 hintStyle: TextStyle(fontSize: 12, color: fg.withAlpha(110)),
                 prefixIcon: Icon(Icons.search, size: 17, color: subtle),
                 suffixIcon: hitCount == 0
@@ -629,29 +721,28 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           ),
-          SizedBox(
-            width: 74,
-            child: Center(
-              child: Text(
-                hitCount == 0
-                    ? _hitText
-                    : '${c.searchCursor < 0 ? 0 : c.searchCursor + 1}/$hitCount',
-                style: TextStyle(fontSize: 11.5, color: subtle),
+          if (!tiny)
+            SizedBox(
+              width: 74,
+              child: Center(
+                child: Text(
+                  hitCount == 0 ? _hitText : '${c.searchCursor < 0 ? 0 : c.searchCursor + 1}/$hitCount',
+                  style: TextStyle(fontSize: 11.5, color: subtle),
+                ),
               ),
             ),
-          ),
           _iconButton(icon: Icons.keyboard_arrow_up, tooltip: '上一处', color: subtle, onTap: () => _stepHit(-1)),
           _iconButton(icon: Icons.keyboard_arrow_down, tooltip: '下一处', color: subtle, onTap: () => _stepHit(1)),
           const SizedBox(width: 6),
           _iconButton(
             icon: Icons.bookmark_add_outlined,
-            tooltip: '添加书签',
+            tooltip: '添加书签（Ctrl+B）',
             color: subtle,
             onTap: book == null ? null : _showAddBookmark,
           ),
           _iconButton(
             icon: Icons.audio_file_outlined,
-            tooltip: '导出 MP3（可选起止）',
+            tooltip: '导出 MP3（可选起止 / 音质）',
             color: subtle,
             onTap: book == null ? null : _exportMp3,
           ),
@@ -677,9 +768,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ── 侧栏 ───────────────────────────────────────────────
-
   Widget _buildSideRail() {
-    final fg = Color(contrastTextOn(c.config.bgColor));
+    final fg = _fg();
     return Container(
       width: 46,
       decoration: BoxDecoration(
@@ -704,15 +794,18 @@ class _HomePageState extends State<HomePage> {
       tooltip: tooltip,
       color: fg.withAlpha(active ? 235 : 130),
       visualDensity: VisualDensity.compact,
-      onPressed: () => setState(() {
-        _sideTab = tab;
-        _sideOpen = true;
-      }),
+      onPressed: () {
+        setState(() {
+          _sideTab = tab;
+          _sideOpen = true;
+        });
+        c.setSidebarOpen(true);
+      },
     );
   }
 
   Widget _buildSidePanel({bool narrow = false}) {
-    final fg = Color(contrastTextOn(c.config.bgColor));
+    final fg = _fg();
     return Container(
       decoration: BoxDecoration(
         color: Color(blendColor(c.config.fgColor, c.config.bgColor, 0.03)),
@@ -735,7 +828,7 @@ class _HomePageState extends State<HomePage> {
                   tooltip: '收起侧栏',
                   visualDensity: VisualDensity.compact,
                   color: fg.withAlpha(140),
-                  onPressed: () => setState(() => _sideOpen = false),
+                  onPressed: _toggleSide,
                 ),
               ],
             ),
@@ -789,6 +882,7 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  // ── 书架（全名 / 后缀 / 路径 / 大小） ─────────────────────
   Widget _buildShelf(Color fg) {
     final entries = c.shelf;
     return Column(
@@ -829,6 +923,16 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  String _fmtTime(String iso) {
+    if (iso.isEmpty) return '未读';
+    final t = DateTime.tryParse(iso);
+    if (t == null) return '未读';
+    String two(int v) => v < 10 ? '0$v' : '$v';
+    return '${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
+  }
+
+  String _fmtSize(BookEntry e) => e.size > 0 ? formatFileSize(e.size) : '大小未知';
+
   Widget _shelfRow(BookEntry entry, Color fg) {
     final active = c.book?.id == entry.id;
     final percent = (entry.progress * 100).toStringAsFixed(0);
@@ -836,7 +940,7 @@ class _HomePageState extends State<HomePage> {
       onTap: () => c.openShelf(entry),
       onSecondaryTap: () => _shelfMenu(entry),
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+        padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
         decoration: BoxDecoration(
           color: active ? Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.30)) : null,
           border: Border(bottom: BorderSide(color: fg.withAlpha(12))),
@@ -845,7 +949,7 @@ class _HomePageState extends State<HomePage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Container(
-              width: 26,
+              width: 30,
               height: 34,
               alignment: Alignment.center,
               decoration: BoxDecoration(
@@ -853,8 +957,8 @@ class _HomePageState extends State<HomePage> {
                 borderRadius: BorderRadius.circular(4),
               ),
               child: Text(
-                entry.format.toUpperCase(),
-                style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: fg.withAlpha(170)),
+                (entry.ext.isEmpty ? entry.format : entry.ext).toUpperCase(),
+                style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w700, color: fg.withAlpha(170)),
               ),
             ),
             const SizedBox(width: 8),
@@ -862,34 +966,43 @@ class _HomePageState extends State<HomePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    entry.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      height: 1.3,
-                      color: fg.withAlpha(230),
-                      fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  Tooltip(
+                    message: entry.path.isEmpty ? entry.title : entry.path,
+                    child: Text(
+                      entry.fileName,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.3,
+                        color: fg.withAlpha(230),
+                        fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                      ),
                     ),
                   ),
+                  const SizedBox(height: 2),
+                  Text(
+                    entry.dirPath.isEmpty ? '（无路径）' : entry.dirPath,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 9.5, color: fg.withAlpha(110)),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${_fmtSize(entry)} · $percent% · ${_fmtTime(entry.lastReadAt)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 9.5, color: fg.withAlpha(140)),
+                  ),
                   const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(2),
-                          child: LinearProgressIndicator(
-                            value: entry.progress,
-                            minHeight: 2.5,
-                            backgroundColor: fg.withAlpha(20),
-                            valueColor: AlwaysStoppedAnimation<Color>(Color(c.config.highlightColor)),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text('$percent%', style: TextStyle(fontSize: 9.5, color: fg.withAlpha(130))),
-                    ],
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      value: entry.progress,
+                      minHeight: 2.5,
+                      backgroundColor: fg.withAlpha(20),
+                      valueColor: AlwaysStoppedAnimation<Color>(Color(c.config.highlightColor)),
+                    ),
                   ),
                 ],
               ),
@@ -912,6 +1025,8 @@ class _HomePageState extends State<HomePage> {
       position: const RelativeRect.fromLTRB(200, 200, 0, 0),
       items: const [
         PopupMenuItem(value: 'open', child: _MenuRow(icon: Icons.play_circle_outline, label: '打开')),
+        PopupMenuItem(value: 'path', child: _MenuRow(icon: Icons.copy_all_outlined, label: '复制完整路径')),
+        PopupMenuItem(value: 'folder', child: _MenuRow(icon: Icons.folder_open, label: '打开所在目录')),
         PopupMenuItem(value: 'rename', child: _MenuRow(icon: Icons.edit_outlined, label: '重命名')),
         PopupMenuItem(value: 'remove', child: _MenuRow(icon: Icons.delete_outline, label: '从书架移除')),
       ],
@@ -920,6 +1035,18 @@ class _HomePageState extends State<HomePage> {
     switch (selected) {
       case 'open':
         await c.openShelf(entry);
+        break;
+      case 'path':
+        await _copyPlain(entry.path, '路径');
+        break;
+      case 'folder':
+        if (entry.dirPath.isNotEmpty) {
+          if (Platform.isWindows) {
+            await Process.run('explorer', [entry.dirPath]);
+          } else {
+            await Process.run('xdg-open', [entry.dirPath]);
+          }
+        }
         break;
       case 'rename':
         final ctrl = TextEditingController(text: entry.title);
@@ -943,6 +1070,7 @@ class _HomePageState extends State<HomePage> {
     setState(() {});
   }
 
+  // ── 大纲（懒构建） ─────────────────────────────────────
   List<_OutlineNode> _outlineNodes(ParsedBook book) {
     final roots = <_OutlineNode>[];
     final stack = <_OutlineNode>[];
@@ -961,6 +1089,62 @@ class _HomePageState extends State<HomePage> {
     return roots;
   }
 
+  /// 拍平成行列表 + ListView.builder：千章书不再每读一句重建几千个 InkWell
+  List<_OutlineRow> _flattenOutline(ParsedBook book) {
+    final sign = '${_signOf()}|$_collapseEpoch';
+    if (sign == _outlineCacheSign) return _outlineRows;
+    _outlineCacheSign = sign;
+    final rows = <_OutlineRow>[];
+    void walk(List<_OutlineNode> nodes, int depth) {
+      for (final n in nodes) {
+        final hasKids = n.children.isNotEmpty;
+        final collapsed = _collapsed.contains(n.index);
+        rows.add(_OutlineRow(n.index, depth, hasKids, collapsed));
+        if (hasKids && !collapsed) walk(n.children, depth + 1);
+      }
+    }
+
+    walk(_outlineNodes(book), 0);
+    _outlineRows = rows;
+    return rows;
+  }
+
+  void _expandAncestors(int chapter) {
+    final book = c.book;
+    if (book == null || chapter < 0 || chapter >= book.chapters.length) return;
+    var level = book.chapters[chapter].level;
+    var changed = false;
+    for (var i = chapter - 1; i >= 0 && level > 1; i--) {
+      if (book.chapters[i].level < level) {
+        if (_collapsed.remove(i)) changed = true;
+        level = book.chapters[i].level;
+      }
+    }
+    if (changed) _collapseEpoch++;
+  }
+
+  void _locateOutline() {
+    final book = c.book;
+    if (book == null || book.chapters.isEmpty) return;
+    final current = c.player.chapterIndex;
+    if (current < 0) return;
+    final rows = _flattenOutline(book);
+    var rowIndex = -1;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].index == current) {
+        rowIndex = i;
+        break;
+      }
+    }
+    if (rowIndex < 0 || !_outlineScroll.isAttached) return;
+    _outlineScroll.scrollTo(
+      index: rowIndex,
+      alignment: 0.3,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
   Widget _buildOutline(Color fg) {
     final book = c.book;
     if (book == null || book.chapters.isEmpty) {
@@ -975,75 +1159,8 @@ class _HomePageState extends State<HomePage> {
         ),
       );
     }
-    final rows = <Widget>[];
+    final rows = _flattenOutline(book);
     final current = c.player.chapterIndex;
-
-    void walk(List<_OutlineNode> nodes, int depth) {
-      for (final node in nodes) {
-        final ch = book.chapters[node.index];
-        final active = node.index == current;
-        final hasKids = node.children.isNotEmpty;
-        final collapsed = _collapsed.contains(node.index);
-        final fontSize = depth == 0 ? 12.5 : (depth == 1 ? 12.0 : 11.5);
-        rows.add(InkWell(
-          key: active ? _outlineCurrentKey : null,
-          onTap: () {
-            final ch = book.chapters[node.index];
-            c.player.jumpTo(book.sentenceIndexAt(book.chapterCharStart(node.index)), autoplay: false);
-            _jumpToParagraph(ch.start, align: 0.04);
-            setState(() {});
-          },
-          child: Container(
-            margin: const EdgeInsets.fromLTRB(6, 1, 6, 1),
-            padding: EdgeInsets.fromLTRB(4 + math.min(depth, 4) * 11, 5, 6, 5),
-            decoration: BoxDecoration(
-              color: active ? Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.45)) : null,
-              borderRadius: BorderRadius.circular(5),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(
-                  width: 16,
-                  child: hasKids
-                      ? InkWell(
-                          onTap: () => setState(() {
-                            if (!_collapsed.remove(node.index)) _collapsed.add(node.index);
-                          }),
-                          child: Icon(
-                            collapsed ? Icons.chevron_right : Icons.expand_more,
-                            size: 15,
-                            color: fg.withAlpha(140),
-                          ),
-                        )
-                      : (depth > 0
-                          ? Center(child: Container(width: 3, height: 3, decoration: BoxDecoration(color: fg.withAlpha(90), shape: BoxShape.circle)))
-                          : null),
-                ),
-                const SizedBox(width: 4),
-                Expanded(
-                  child: Text(
-                    ch.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: fontSize,
-                      height: 1.32,
-                      fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                      color: fg.withAlpha(active ? 235 : 200),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ));
-        if (hasKids && !collapsed) walk(node.children, depth + 1);
-      }
-    }
-
-    walk(_outlineNodes(book), 0);
-
     return Column(
       children: [
         Padding(
@@ -1059,7 +1176,11 @@ class _HomePageState extends State<HomePage> {
                     c.player.jumpTo(book.sentenceIndexAt(book.chapterCharStart(ch)), autoplay: false);
                     _jumpToParagraph(book.chapters[ch].start, align: 0.04);
                   }
+                  _expandAncestors(ch);
                   setState(() {});
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) _locateOutline();
+                  });
                 },
                 icon: const Icon(Icons.my_location, size: 13),
                 label: const Text('定位', style: TextStyle(fontSize: 11)),
@@ -1073,8 +1194,79 @@ class _HomePageState extends State<HomePage> {
           ),
         ),
         Divider(height: 1, color: fg.withAlpha(16)),
-        Expanded(child: ListView(padding: const EdgeInsets.only(top: 4, bottom: 32), children: rows)),
+        Expanded(
+          child: ScrollablePositionedList.builder(
+            itemScrollController: _outlineScroll,
+            padding: const EdgeInsets.only(top: 4, bottom: 32),
+            itemCount: rows.length,
+            itemBuilder: (_, i) => _outlineRowWidget(book, rows[i], current, fg),
+          ),
+        ),
       ],
+    );
+  }
+
+  Widget _outlineRowWidget(ParsedBook book, _OutlineRow row, int current, Color fg) {
+    final ch = book.chapters[row.index];
+    final active = row.index == current;
+    final fontSize = row.depth == 0 ? 12.5 : (row.depth == 1 ? 12.0 : 11.5);
+    return InkWell(
+      onTap: () {
+        c.player.jumpTo(book.sentenceIndexAt(book.chapterCharStart(row.index)), autoplay: false);
+        _jumpToParagraph(ch.start, align: 0.04);
+        setState(() {});
+      },
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(6, 1, 6, 1),
+        padding: EdgeInsets.fromLTRB(4 + math.min(row.depth, 4) * 11, 5, 6, 5),
+        decoration: BoxDecoration(
+          color: active ? Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.45)) : null,
+          borderRadius: BorderRadius.circular(5),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 16,
+              child: row.hasKids
+                  ? InkWell(
+                      onTap: () => setState(() {
+                        if (!_collapsed.remove(row.index)) _collapsed.add(row.index);
+                        _collapseEpoch++;
+                      }),
+                      child: Icon(
+                        row.collapsed ? Icons.chevron_right : Icons.expand_more,
+                        size: 15,
+                        color: fg.withAlpha(140),
+                      ),
+                    )
+                  : (row.depth > 0
+                      ? Center(
+                          child: Container(
+                            width: 3,
+                            height: 3,
+                            decoration: BoxDecoration(color: fg.withAlpha(90), shape: BoxShape.circle),
+                          ),
+                        )
+                      : null),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                ch.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: fontSize,
+                  height: 1.32,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  color: fg.withAlpha(active ? 235 : 200),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1142,27 +1334,11 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  // ── 正文 ───────────────────────────────────────────────
-
+  // ── 正文 / 阅读记录首页 ─────────────────────────────────
   Widget _buildReader() {
     final book = c.book;
-    final fg = Color(contrastTextOn(c.config.bgColor));
-    if (book == null) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.auto_stories_outlined, size: 46, color: fg.withAlpha(90)),
-            const SizedBox(height: 14),
-            Text('把 TXT / MD / EPUB 拖进来，或点左上角打开',
-                style: TextStyle(fontSize: 13, color: fg.withAlpha(140))),
-            const SizedBox(height: 6),
-            Text('支持章回体识别 · 多引擎朗读 · 区间导出 MP3',
-                style: TextStyle(fontSize: 11.5, color: fg.withAlpha(110))),
-          ],
-        ),
-      );
-    }
+    final fg = _fg();
+    if (book == null) return _buildLibrary(fg);
     if (c.loading) {
       return Center(child: Text('解析中…', style: TextStyle(fontSize: 13, color: fg.withAlpha(150))));
     }
@@ -1182,11 +1358,235 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  /// 启动后主界面：看书记录列表（按最近阅读排序），直接读原路径，不复制书籍
+  Widget _buildLibrary(Color fg) {
+    final entries = List<BookEntry>.from(c.shelf)
+      ..sort((a, b) {
+        final x = a.lastReadAt.isEmpty ? '0' : a.lastReadAt;
+        final y = b.lastReadAt.isEmpty ? '0' : b.lastReadAt;
+        return y.compareTo(x);
+      });
+    final lastId = c.config.lastBookId;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 18, 24, 8),
+          child: Row(
+            children: [
+              Icon(Icons.auto_stories_outlined, size: 22, color: fg.withAlpha(160)),
+              const SizedBox(width: 10),
+              Text('阅读记录',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: fg.withAlpha(230))),
+              const SizedBox(width: 10),
+              Text('${entries.length} 本', style: TextStyle(fontSize: 12, color: fg.withAlpha(130))),
+              const Spacer(),
+              OutlinedButton.icon(
+                onPressed: _pickFile,
+                icon: const Icon(Icons.folder_open, size: 16),
+                label: const Text('打开文件', style: TextStyle(fontSize: 12)),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: _importClipboard,
+                icon: const Icon(Icons.content_paste_go_outlined, size: 16),
+                label: const Text('读取剪贴板', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 10),
+          child: Text(
+            '书籍直接读取原始路径，不复制到软件目录；本地只保存配置、日志与解析缓存。'
+            '快捷键：空格 播放/暂停 · ←/→ 上/下一句 · Ctrl+F 搜索 · Ctrl+O 打开 · Ctrl+B 书签',
+            style: TextStyle(fontSize: 11.5, color: fg.withAlpha(120), height: 1.5),
+          ),
+        ),
+        Divider(height: 1, color: fg.withAlpha(16)),
+        Expanded(
+          child: entries.isEmpty
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.file_download_outlined, size: 46, color: fg.withAlpha(90)),
+                      const SizedBox(height: 14),
+                      Text('把 TXT / MD / EPUB / DOCX 拖进来，或点右上角打开',
+                          style: TextStyle(fontSize: 13, color: fg.withAlpha(150))),
+                      const SizedBox(height: 6),
+                      Text('支持章回体识别 · 多引擎朗读 · 区间导出 MP3',
+                          style: TextStyle(fontSize: 11.5, color: fg.withAlpha(110))),
+                    ],
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+                  itemCount: entries.length,
+                  itemBuilder: (_, i) => _recordCard(entries[i], fg, entries[i].id == lastId),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _recordCard(BookEntry entry, Color fg, bool isLast) {
+    final percent = (entry.progress * 100).toStringAsFixed(1);
+    final missing = entry.path.isNotEmpty && !File(entry.path).existsSync();
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: Color(blendColor(c.config.fgColor, c.config.bgColor, isLast ? 0.07 : 0.035)),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isLast ? Color(c.config.highlightColor).withAlpha(120) : fg.withAlpha(16),
+        ),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: missing ? () => _toast('文件已不存在：${entry.path}') : () => c.openShelf(entry),
+        onSecondaryTap: () => _shelfMenu(entry),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 44,
+                height: 52,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: fg.withAlpha(14),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  (entry.ext.isEmpty ? entry.format : entry.ext).toUpperCase(),
+                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: fg.withAlpha(180)),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        if (isLast) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Color(c.config.highlightColor).withAlpha(70),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text('继续上次',
+                                style: TextStyle(fontSize: 9.5, color: fg.withAlpha(210))),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        Expanded(
+                          child: Tooltip(
+                            message: entry.path,
+                            child: Text(
+                              entry.fileName,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                height: 1.3,
+                                fontWeight: FontWeight.w600,
+                                color: fg.withAlpha(missing ? 130 : 235),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Icon(Icons.folder_outlined, size: 12, color: fg.withAlpha(110)),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            entry.dirPath.isEmpty ? '（无路径）' : entry.dirPath,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: fg.withAlpha(120)),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 3,
+                      children: [
+                        _metaChip(fg, Icons.sd_storage_outlined, _fmtSize(entry)),
+                        _metaChip(fg, Icons.text_fields, '约 ${entry.totalChars} 字'),
+                        _metaChip(fg, Icons.pie_chart_outline, '$percent%'),
+                        _metaChip(fg, Icons.schedule, _fmtTime(entry.lastReadAt)),
+                        if (missing) _metaChip(fg, Icons.error_outline, '文件已移动或删除'),
+                      ],
+                    ),
+                    const SizedBox(height: 7),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(2),
+                      child: LinearProgressIndicator(
+                        value: entry.progress,
+                        minHeight: 3,
+                        backgroundColor: fg.withAlpha(20),
+                        valueColor: AlwaysStoppedAnimation<Color>(Color(c.config.highlightColor)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Column(
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: missing ? null : () => c.openShelf(entry),
+                    icon: const Icon(Icons.play_arrow, size: 16),
+                    label: Text(entry.progress > 0 ? '继续' : '开始', style: const TextStyle(fontSize: 12)),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  IconButton(
+                    icon: const Icon(Icons.more_vert, size: 17),
+                    color: fg.withAlpha(130),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _shelfMenu(entry),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _metaChip(Color fg, IconData icon, String text) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, size: 11, color: fg.withAlpha(110)),
+        const SizedBox(width: 3),
+        Text(text, style: TextStyle(fontSize: 10.5, color: fg.withAlpha(150))),
+      ],
+    );
+  }
+
+  /// 正文段落：用全文原始区间渲染，句与句之间的空白/换行原样保留
+  /// （旧版把各句 text 直接拼接，英文会变成 "…end.Next sentence…"）
   Widget _buildParagraph(int pIndex, Color fg, Map<int, List<List<int>>> hits, double width) {
     final book = c.book!;
     final idxs = _byPara[pIndex] ?? const <int>[];
     if (idxs.isEmpty) return const SizedBox.shrink();
-
     final baseStyle = TextStyle(
       fontSize: c.config.fontSize,
       height: c.config.lineHeight,
@@ -1194,93 +1594,90 @@ class _HomePageState extends State<HomePage> {
       color: fg.withAlpha(225),
     );
     final currentIndex = c.player.index;
-    final isChapterTitle = book.chapterHints.any((h) => h.offset == book.paragraphStarts[pIndex]) ||
-        book.chapters.any((ch) => ch.start == pIndex && ch.title.length <= 40);
-    final spans = <TextSpan>[];
-    var hasHit = false;
-
-    for (final i in idxs) {
-      final text = book.sentences[i].text;
-      final ranges = hits[i];
-      final isCurrent = i == currentIndex && c.book != null && c.player.playing;
-      if (ranges == null || ranges.isEmpty) {
-        spans.add(TextSpan(
-          text: text,
-          style: isCurrent
-              ? TextStyle(backgroundColor: Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.55)))
-              : null,
-        ));
-        continue;
-      }
-      hasHit = true;
-      var cursor = 0;
-      final sorted = List<List<int>>.from(ranges)..sort((a, b) => a[0].compareTo(b[0]));
-      for (final r in sorted) {
-        final a = r[0].clamp(cursor, text.length).toInt();
-        final z = r[1].clamp(a, text.length).toInt();
-        if (a > cursor) {
-          spans.add(TextSpan(
-            text: text.substring(cursor, a),
-            style: isCurrent
-                ? TextStyle(backgroundColor: Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.55)))
-                : null,
-          ));
-        }
-        final isCurrentHit = c.searchCursor >= 0 &&
-            c.searchCursor < c.searchHits.length &&
-            c.searchHits[c.searchCursor].start >= book.sentences[i].start + a &&
-            c.searchHits[c.searchCursor].end <= book.sentences[i].start + z + 1;
-        spans.add(TextSpan(
-          text: text.substring(a, z),
-          style: TextStyle(
-            backgroundColor: isCurrentHit
-                ? Color(blendColor(c.config.fgColor, c.config.highlightColor, 0.75))
-                : Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.85)),
-            fontWeight: isCurrentHit ? FontWeight.w700 : FontWeight.w500,
-          ),
-        ));
-        cursor = z;
-      }
-      if (cursor < text.length) {
-        spans.add(TextSpan(
-          text: text.substring(cursor),
-          style: isCurrent
-              ? TextStyle(backgroundColor: Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.55)))
-              : null,
-        ));
-      }
-    }
-
+    final isChapterTitle = book.isChapterTitleParagraph(pIndex);
     final paragraphStyle = isChapterTitle
         ? baseStyle.copyWith(fontWeight: FontWeight.w700, fontSize: c.config.fontSize + 2, height: 1.5)
         : baseStyle;
-
+    final start = book.paragraphCharStart(pIndex);
+    var end = book.paragraphCharEnd(pIndex);
+    while (end > start && _isWs(book.fullText[end - 1])) {
+      end--;
+    }
+    final currentBg = Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.55));
+    final spans = <TextSpan>[];
+    var hasHit = false;
+    var cursor = start;
+    for (final i in idxs) {
+      final s = book.sentences[i];
+      if (s.start > cursor) {
+        spans.add(TextSpan(text: _gapText(book.fullText.substring(cursor, s.start))));
+      }
+      final text = s.text;
+      final ranges = hits[i];
+      final isCurrent = i == currentIndex && c.player.playing;
+      final normalStyle = isCurrent ? TextStyle(backgroundColor: currentBg) : null;
+      if (ranges == null || ranges.isEmpty) {
+        spans.add(TextSpan(text: text, style: normalStyle));
+      } else {
+        hasHit = true;
+        var cur = 0;
+        final sorted = List<List<int>>.from(ranges)..sort((a, b) => a[0].compareTo(b[0]));
+        for (final r in sorted) {
+          final a = r[0].clamp(cur, text.length).toInt();
+          final z = r[1].clamp(a, text.length).toInt();
+          if (a > cur) {
+            spans.add(TextSpan(text: text.substring(cur, a), style: normalStyle));
+          }
+          final isCurrentHit = c.searchCursor >= 0 &&
+              c.searchCursor < c.searchHits.length &&
+              c.searchHits[c.searchCursor].start >= s.start + a &&
+              c.searchHits[c.searchCursor].end <= s.start + z + 1;
+          spans.add(TextSpan(
+            text: text.substring(a, z),
+            style: TextStyle(
+              backgroundColor: isCurrentHit
+                  ? Color(blendColor(c.config.fgColor, c.config.highlightColor, 0.75))
+                  : Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.85)),
+              fontWeight: isCurrentHit ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ));
+          cur = z;
+        }
+        if (cur < text.length) {
+          spans.add(TextSpan(text: text.substring(cur), style: normalStyle));
+        }
+      }
+      cursor = s.end;
+    }
+    if (cursor < end) {
+      spans.add(TextSpan(text: _gapText(book.fullText.substring(cursor, end))));
+    }
     return Padding(
       padding: EdgeInsets.symmetric(vertical: isChapterTitle ? 12 : 6, horizontal: 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (hasHit || isChapterTitle) const SizedBox(height: 0),
-          GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onTapUp: (details) {
-              final idx = _sentenceAt(details.localPosition, math.max(1.0, width - 6), paragraphStyle, spans, idxs);
-              if (idx == null) return;
-              c.player.jumpTo(idx);
-              _scrollToCurrent();
-              setState(() {});
-            },
-            onSecondaryTapUp: (details) => _showParagraphMenu(idxs.first, details.globalPosition),
-            child: Container(
-              width: double.infinity,
-              color: Colors.transparent,
-              child: Text.rich(
-                TextSpan(style: paragraphStyle, children: spans),
-                textAlign: TextAlign.justify,
-              ),
-            ),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTapUp: (details) {
+          final idx = _sentenceAt(
+              details.localPosition, math.max(1.0, width - 6), paragraphStyle, spans, idxs, start);
+          if (idx == null) return;
+          c.player.jumpTo(idx);
+          _scrollToCurrent();
+          setState(() {});
+        },
+        onSecondaryTapUp: (details) {
+          final idx = _sentenceAt(
+                  details.localPosition, math.max(1.0, width - 6), paragraphStyle, spans, idxs, start) ??
+              idxs.first;
+          _showParagraphMenu(idx, details.globalPosition);
+        },
+        child: Container(
+          width: double.infinity,
+          color: Colors.transparent,
+          child: Text.rich(
+            TextSpan(style: paragraphStyle, children: spans),
+            textAlign: TextAlign.justify,
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1346,14 +1743,13 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ── 控制条 ─────────────────────────────────────────────
-
   Widget _buildControlBar() {
-    final fg = Color(contrastTextOn(c.config.bgColor));
+    final fg = _fg();
     final p = c.player;
     final book = c.book!;
     final chapter = p.chapterIndex;
     final progress = book.totalChars == 0 ? 0.0 : (p.charOffset / book.totalChars).clamp(0.0, 1.0).toDouble();
-
+    final bitrate = normalizeBitrate(c.config.activeEngine?.bitrate ?? 64);
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
       decoration: BoxDecoration(
@@ -1363,6 +1759,7 @@ class _HomePageState extends State<HomePage> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (p.error.isNotEmpty) _errorBanner(fg, p),
           ClipRRect(
             borderRadius: BorderRadius.circular(2),
             child: LinearProgressIndicator(
@@ -1373,78 +1770,129 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           const SizedBox(height: 6),
-          Row(
-            children: [
-              SizedBox(
-                width: 56,
-                child: Text('${p.index + 1}/${p.total}',
-                    style: TextStyle(fontSize: 11, color: fg.withAlpha(150))),
-              ),
-              IconButton(
-                icon: const Icon(Icons.skip_previous, size: 21),
-                tooltip: '上一句',
-                color: fg.withAlpha(190),
-                visualDensity: VisualDensity.compact,
-                onPressed: p.previous,
-              ),
-              IconButton(
-                icon: Icon(p.playing && !p.paused ? Icons.pause_circle_filled : Icons.play_circle_filled, size: 30),
-                tooltip: p.playing && !p.paused ? '暂停' : '播放',
-                color: Color(c.config.highlightColor),
-                onPressed: p.toggle,
-              ),
-              IconButton(
-                icon: const Icon(Icons.skip_next, size: 21),
-                tooltip: '下一句',
-                color: fg.withAlpha(190),
-                visualDensity: VisualDensity.compact,
-                onPressed: p.next,
-              ),
-              IconButton(
-                icon: const Icon(Icons.stop_circle_outlined, size: 21),
-                tooltip: '停止',
-                color: fg.withAlpha(160),
-                visualDensity: VisualDensity.compact,
-                onPressed: p.stop,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  chapter >= 0 ? '${book.chapters[chapter].title} · ${p.speechState}' : p.speechState,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: fg.withAlpha(150)),
-                ),
-              ),
-              _miniDrop(
-                label: '${p.speed.toStringAsFixed(2)}x',
-                icon: Icons.speed,
-                fg: fg,
-                onTap: _showSpeedMenu,
-              ),
-              _miniDrop(
-                label: _voiceShortName(p.voice),
-                icon: Icons.record_voice_over_outlined,
-                fg: fg,
-                onTap: _showVoicePicker,
-              ),
-              _miniDrop(
-                label: p.sleepLabel == '关闭' ? '定时' : '定时✓',
-                icon: Icons.bedtime_outlined,
-                fg: fg,
-                onTap: _showSleepMenu,
-              ),
-              _miniDrop(
-                label: '缓存 ${p.bufferedCount}',
-                icon: Icons.bolt_outlined,
-                fg: fg,
-                onTap: () => _toast(
-                  '已缓存 ${p.bufferedCount} 句 / ${formatFileSize(p.bufferedBytes)}\n'
-                  '预读目标 ${p.prefetchTarget} 句 · 并发 ${c.config.poolSize}\n'
-                  '${p.error.isEmpty ? '无异常' : '最近异常：${p.error}'}',
-                ),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (ctx, cons) {
+              final compact = cons.maxWidth < 780;
+              return Row(
+                children: [
+                  SizedBox(
+                    width: 56,
+                    child: Text('${p.index + 1}/${p.total}',
+                        style: TextStyle(fontSize: 11, color: fg.withAlpha(150))),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.skip_previous, size: 21),
+                    tooltip: '上一句（←）',
+                    color: fg.withAlpha(190),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: p.previous,
+                  ),
+                  IconButton(
+                    icon: Icon(p.playing && !p.paused ? Icons.pause_circle_filled : Icons.play_circle_filled,
+                        size: 30),
+                    tooltip: p.playing && !p.paused ? '暂停（空格）' : '播放（空格）',
+                    color: Color(c.config.highlightColor),
+                    onPressed: p.toggle,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.skip_next, size: 21),
+                    tooltip: '下一句（→）',
+                    color: fg.withAlpha(190),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: p.next,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.stop_circle_outlined, size: 21),
+                    tooltip: '停止',
+                    color: fg.withAlpha(160),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: p.stop,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      chapter >= 0 ? '${book.chapters[chapter].title} · ${p.speechState}' : p.speechState,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.5, color: fg.withAlpha(150)),
+                    ),
+                  ),
+                  _miniDrop(
+                    label: '${p.speed.toStringAsFixed(2)}x',
+                    icon: Icons.speed,
+                    fg: fg,
+                    onTap: _showSpeedMenu,
+                  ),
+                  _miniDrop(
+                    label: '${bitrate}k',
+                    icon: Icons.high_quality_outlined,
+                    fg: fg,
+                    onTap: _showBitrateMenu,
+                  ),
+                  _miniDrop(
+                    label: _voiceShortName(p.voice),
+                    icon: Icons.record_voice_over_outlined,
+                    fg: fg,
+                    onTap: _showVoicePicker,
+                  ),
+                  if (!compact)
+                    _miniDrop(
+                      label: p.sleepLabel == '关闭' ? '定时' : '定时✓',
+                      icon: Icons.bedtime_outlined,
+                      fg: fg,
+                      onTap: _showSleepMenu,
+                    ),
+                  if (!compact)
+                    _miniDrop(
+                      label: '缓存 ${p.bufferedCount}',
+                      icon: Icons.bolt_outlined,
+                      fg: fg,
+                      onTap: () => _toast(
+                        '已缓存 ${p.bufferedCount} 句 / ${formatFileSize(p.bufferedBytes)}\n'
+                        '预读目标 ${p.prefetchTarget} 句 · 播放并发 ${c.config.prefetchDepth}\n'
+                        '导出默认并发 ${c.config.poolSize} · 音质 ${bitrate}kbps\n'
+                        '音频管道：${p.usingFileFallback || Platform.isWindows ? '文件（Windows 直出）' : '内存'}\n'
+                        '${p.error.isEmpty ? '无异常' : '最近异常：${p.error}'}',
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 合成/播放失败不再只藏在 toast 里：显式错误条 + 一键重试
+  Widget _errorBanner(Color fg, ReaderPlayer p) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+      decoration: BoxDecoration(
+        color: Colors.red.withAlpha(28),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: Colors.red.withAlpha(70)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.error_outline, size: 15, color: Colors.redAccent),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              p.error,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11.5, color: fg.withAlpha(210)),
+            ),
+          ),
+          TextButton(
+            onPressed: () => p.play(from: p.index),
+            child: const Text('重试', style: TextStyle(fontSize: 11.5)),
+          ),
+          TextButton(
+            onPressed: _openSettings,
+            child: const Text('检查引擎', style: TextStyle(fontSize: 11.5)),
           ),
         ],
       ),
@@ -1486,13 +1934,20 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-// ────────────────────────────── 侧栏 / 菜单小件 ──────────────────────────────
-
+// ────────────────────────────── 共享小件 ──────────────────────────────
 class _OutlineNode {
   final int index;
   final int level;
   final List<_OutlineNode> children = <_OutlineNode>[];
   _OutlineNode(this.index, this.level);
+}
+
+class _OutlineRow {
+  final int index;
+  final int depth;
+  final bool hasKids;
+  final bool collapsed;
+  const _OutlineRow(this.index, this.depth, this.hasKids, this.collapsed);
 }
 
 T? _firstOrNullOf<T>(Iterable<T> items, bool Function(T item) test) {
@@ -1506,7 +1961,6 @@ class _MenuRow extends StatelessWidget {
   final IconData icon;
   final String label;
   const _MenuRow({required this.icon, required this.label});
-
   @override
   Widget build(BuildContext context) {
     return Row(
@@ -1519,12 +1973,76 @@ class _MenuRow extends StatelessWidget {
   }
 }
 
-// ────────────────────────────── 导出对话框 ──────────────────────────────
+/// 松手才提交的滑杆：拖动过程只改本地显示，避免每 tick 触发重启/重合成
+class _CommitSlider extends StatefulWidget {
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final String suffix;
+  final int decimals;
+  final ValueChanged<double> onCommit;
+  const _CommitSlider({
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.onCommit,
+    this.suffix = '',
+    this.decimals = 0,
+  });
+  @override
+  State<_CommitSlider> createState() => _CommitSliderState();
+}
 
+class _CommitSliderState extends State<_CommitSlider> {
+  double? _drag;
+  @override
+  Widget build(BuildContext context) {
+    final value = (_drag ?? widget.value).clamp(widget.min, widget.max).toDouble();
+    return Row(
+      children: [
+        SizedBox(width: 84, child: Text(widget.label, style: const TextStyle(fontSize: 12))),
+        Expanded(
+          child: Slider(
+            value: value,
+            min: widget.min,
+            max: widget.max,
+            onChanged: (v) => setState(() => _drag = v),
+            onChangeEnd: (v) {
+              setState(() => _drag = null);
+              widget.onCommit(v);
+            },
+          ),
+        ),
+        SizedBox(
+          width: 62,
+          child: Text(
+            '${value.toStringAsFixed(widget.decimals)}${widget.suffix}',
+            textAlign: TextAlign.right,
+            style: const TextStyle(fontSize: 11.5),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SectionTitle extends StatelessWidget {
+  final String text;
+  const _SectionTitle(this.text);
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6, top: 2),
+      child: Text(text, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+    );
+  }
+}
+// ────────────────────────────── 导出对话框 ──────────────────────────────
 class ExportDialog extends StatefulWidget {
   final ReaderController controller;
   const ExportDialog({super.key, required this.controller});
-
   @override
   State<ExportDialog> createState() => _ExportDialogState();
 }
@@ -1542,16 +2060,16 @@ class _ExportDialogState extends State<ExportDialog> {
   String _voice = '';
   double _speed = 1.0;
   int _threads = 4;
+  int _bitrate = 64;
   int _elapsed = 0;
   Timer? _ticker;
   final TextEditingController _fromCtrl = TextEditingController();
   final TextEditingController _toCtrl = TextEditingController();
   final TextEditingController _voiceCtrl = TextEditingController();
-
   ReaderController get c => widget.controller;
   int get _total => c.book?.sentences.length ?? 0;
-
-  EngineConfig? get _cfg => _firstOrNullOf(c.config.engines, (e) => e.id == _engineId) ??
+  EngineConfig? get _cfg =>
+      _firstOrNullOf(c.config.engines, (e) => e.id == _engineId) ??
       (c.config.engines.isEmpty ? null : c.config.engines.first);
 
   @override
@@ -1566,6 +2084,7 @@ class _ExportDialogState extends State<ExportDialog> {
     _voice = c.player.voice.trim().isNotEmpty ? c.player.voice : (active?.voice ?? '');
     _speed = c.player.speed.clamp(0.75, 2.0).toDouble();
     _threads = c.config.poolSize.clamp(1, 8).toInt();
+    _bitrate = normalizeBitrate(active?.bitrate ?? 64);
     _voiceCtrl.text = _voice;
     _applyChapter();
   }
@@ -1586,7 +2105,10 @@ class _ExportDialogState extends State<ExportDialog> {
 
   void _applyChapter() {
     final book = c.book;
-    if (book == null || book.chapters.isEmpty) return;
+    if (book == null || book.chapters.isEmpty) {
+      _syncCtrls();
+      return;
+    }
     final idx = _chapter.clamp(0, book.chapters.length - 1).toInt();
     final range = book.chapterSentenceRange(idx);
     _from = range.$1;
@@ -1660,12 +2182,14 @@ class _ExportDialogState extends State<ExportDialog> {
       setState(() => _elapsed += 500);
     });
     try {
+      // 导出用独立克隆的引擎配置：音质在这里单独指定，不影响正在朗读的播放器
+      final exportCfg = cfg.clone()..bitrate = normalizeBitrate(_bitrate);
       final report = await c.exportMp3(
         outputPath: target,
         fromIndex: _from,
         toIndex: _to,
         concurrency: _threads,
-        engineOverride: EngineFactory.create(cfg),
+        engineOverride: EngineFactory.create(exportCfg),
         voiceOverride: _voice.trim().isEmpty ? cfg.voice : _voice.trim(),
         speedOverride: _speed,
         onProgress: (done, total, ratio) {
@@ -1685,7 +2209,8 @@ class _ExportDialogState extends State<ExportDialog> {
           _message = '已取消，未生成文件';
         } else if (report.failed > 0) {
           _message = '完成 ${report.written}/${report.total} 句，失败 ${report.failed} 句'
-              '（第 ${report.failedIndexes.take(5).map((e) => e + 1).join('、')}${report.failedIndexes.length > 5 ? '…' : ''} 句缺内容）';
+              '（第 ${report.failedIndexes.take(5).map((e) => e + 1).join('、')}'
+              '${report.failedIndexes.length > 5 ? '…' : ''} 句缺内容）';
         } else {
           _message = '导出成功：${report.written} 句 / ${formatFileSize(report.bytes)}'
               '，耗时 ${(report.elapsed.inMilliseconds / 1000).toStringAsFixed(1)} 秒';
@@ -1709,10 +2234,11 @@ class _ExportDialogState extends State<ExportDialog> {
     final chapters = book?.chapters ?? const <ChapterRef>[];
     final engines = c.config.engines;
     final elapsedText = '${(_elapsed / 1000).toStringAsFixed(1)} 秒';
+    final screen = MediaQuery.sizeOf(context);
     return AlertDialog(
       title: const Text('导出 MP3'),
       content: SizedBox(
-        width: 560,
+        width: math.min(560.0, screen.width - 80),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1751,12 +2277,10 @@ class _ExportDialogState extends State<ExportDialog> {
                   ],
                   onChanged: _running
                       ? null
-                      : (v) {
-                          setState(() {
+                      : (v) => setState(() {
                             _chapter = v ?? 0;
                             _applyChapter();
-                          });
-                        },
+                          }),
                 )
               else
                 Row(
@@ -1805,16 +2329,20 @@ class _ExportDialogState extends State<ExportDialog> {
                       ),
                       items: [
                         for (final e in engines)
-                          DropdownMenuItem<String>(value: e.id, child: Text(e.name, style: const TextStyle(fontSize: 12))),
+                          DropdownMenuItem<String>(
+                              value: e.id, child: Text(e.name, style: const TextStyle(fontSize: 12))),
                       ],
                       onChanged: _running
                           ? null
                           : (v) => setState(() {
                                 _engineId = v ?? _engineId;
                                 final cfg = _cfg;
-                                if (cfg != null && _voiceCtrl.text.trim().isEmpty) {
-                                  _voice = cfg.voice;
-                                  _voiceCtrl.text = _voice;
+                                if (cfg != null) {
+                                  _bitrate = normalizeBitrate(cfg.bitrate);
+                                  if (_voiceCtrl.text.trim().isEmpty) {
+                                    _voice = cfg.voice;
+                                    _voiceCtrl.text = _voice;
+                                  }
                                 }
                               }),
                     ),
@@ -1849,7 +2377,29 @@ class _ExportDialogState extends State<ExportDialog> {
               const SizedBox(height: 10),
               Row(
                 children: [
-                  Text('语速 ${_speed.toStringAsFixed(2)}×', style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170))),
+                  SizedBox(
+                    width: 132,
+                    child: DropdownButtonFormField<int>(
+                      value: normalizeBitrate(_bitrate),
+                      decoration: const InputDecoration(
+                        labelText: '音质',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: [
+                        for (final b in audioBitrateChoices)
+                          DropdownMenuItem<int>(
+                            value: b,
+                            child: Text('$b kbps${b == 64 ? '（默认）' : ''}',
+                                style: const TextStyle(fontSize: 12)),
+                          ),
+                      ],
+                      onChanged: _running ? null : (v) => setState(() => _bitrate = v ?? 64),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text('语速 ${_speed.toStringAsFixed(2)}×',
+                      style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170))),
                   Expanded(
                     child: Slider(
                       value: _speed.clamp(0.75, 2.0).toDouble(),
@@ -1861,7 +2411,7 @@ class _ExportDialogState extends State<ExportDialog> {
                   ),
                   Text('并发 $_threads', style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170))),
                   SizedBox(
-                    width: 110,
+                    width: 100,
                     child: Slider(
                       value: _threads.toDouble(),
                       min: 1,
@@ -1875,6 +2425,11 @@ class _ExportDialogState extends State<ExportDialog> {
               Text(
                 '第 ${_from + 1} → ${_to + 1} 句，共 ${math.max(0, _to - _from + 1)} 句 / 约 $_chars 字',
                 style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170)),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '导出与朗读共用并发闸门；遇到欠费 / 格式不对会立即停止，不再空跑整章。',
+                style: TextStyle(fontSize: 10.5, color: fg.withAlpha(120)),
               ),
               const SizedBox(height: 10),
               Container(
@@ -1910,10 +2465,7 @@ class _ExportDialogState extends State<ExportDialog> {
       ),
       actions: [
         if (_running)
-          TextButton(
-            onPressed: () => setState(() => _cancel = true),
-            child: const Text('取消'),
-          )
+          TextButton(onPressed: () => setState(() => _cancel = true), child: const Text('取消'))
         else
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭')),
         FilledButton(
@@ -1933,11 +2485,9 @@ class _ExportDialogState extends State<ExportDialog> {
 }
 
 // ────────────────────────────── 音色选择 ──────────────────────────────
-
 class VoicePickerDialog extends StatefulWidget {
   final ReaderController controller;
   const VoicePickerDialog({super.key, required this.controller});
-
   @override
   State<VoicePickerDialog> createState() => _VoicePickerDialogState();
 }
@@ -1948,7 +2498,7 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
   final TextEditingController _customVoice = TextEditingController();
   List<Map<String, dynamic>> _fishModels = const [];
   bool _loadingModels = false;
-
+  String _previewing = '';
   ReaderController get c => widget.controller;
 
   @override
@@ -1967,15 +2517,19 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
 
   EngineConfig? get _cfg => _firstOrNullOf(c.config.engines, (e) => e.id == _engineId);
 
+  /// 试听会自动暂停主播放，结束后恢复（播放器内部处理）
   Future<void> _preview(String voiceId) async {
     final cfg = _cfg;
-    if (cfg == null) return;
+    if (cfg == null || voiceId.trim().isEmpty) return;
+    setState(() => _previewing = voiceId);
     final message = await c.player.previewVoice(
       engine: EngineFactory.create(cfg),
       voice: voiceId,
       speed: c.player.speed,
     );
-    if (mounted) _toast(message);
+    if (!mounted) return;
+    setState(() => _previewing = '');
+    _toast(message);
   }
 
   void _toast(String message) {
@@ -1988,7 +2542,10 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
   void _use(String voiceId) {
     final cfg = _cfg;
     if (cfg == null) return;
-    cfg.voice = voiceId;
+    if (voiceId.trim().isEmpty) {
+      _toast('音色 ID 不能为空');
+      return;
+    }
     c.selectVoiceId(cfg.id, voiceId);
     Navigator.pop(context);
   }
@@ -1999,11 +2556,14 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
     setState(() => _loadingModels = true);
     try {
       final models = await FishEngine(cfg).fetchModels();
+      if (!mounted) return;
       setState(() {
         _fishModels = models;
         _loadingModels = false;
       });
+      if (models.isEmpty) _toast('没有拉到模型，检查 API Key 或账号里是否有模型');
     } catch (e) {
+      if (!mounted) return;
       setState(() => _loadingModels = false);
       _toast('拉取失败：$e');
     }
@@ -2013,11 +2573,12 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
   Widget build(BuildContext context) {
     final engines = c.config.engines;
     final cfg = _cfg;
+    final screen = MediaQuery.sizeOf(context);
     return AlertDialog(
       title: Text('发音人 · ${cfg?.name ?? ''}'),
       content: SizedBox(
-        width: 620,
-        height: 560,
+        width: math.min(620.0, screen.width - 80),
+        height: math.min(560.0, screen.height - 180),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -2031,6 +2592,7 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
                     onSelected: (_) => setState(() {
                       _engineId = e.id;
                       _fishModels = const [];
+                      _customVoice.text = e.voice;
                     }),
                   ),
               ],
@@ -2041,12 +2603,16 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
         ),
       ),
       actions: [
-        if (cfg != null && cfg.kind == EngineKind.custom)
+        if (cfg != null && cfg.kind == EngineKind.custom) ...[
+          TextButton(
+            onPressed: () => _preview(_customVoice.text.trim().isEmpty ? 'default' : _customVoice.text.trim()),
+            child: const Text('试听'),
+          ),
           FilledButton(
             onPressed: () => _use(_customVoice.text.trim().isEmpty ? 'default' : _customVoice.text.trim()),
             child: const Text('使用'),
-          )
-        else
+          ),
+        ] else
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭')),
       ],
     );
@@ -2056,9 +2622,10 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
     if (cfg == null) return const Center(child: Text('没有可用引擎'));
     switch (cfg.kind) {
       case EngineKind.microsoft:
-        final query = _msFilter.text.trim();
+        final query = _msFilter.text.trim().toLowerCase();
         final voices = defaultMsVoices46
-            .where((v) => query.isEmpty || v.shortName.toLowerCase().contains(query.toLowerCase()) || v.tag.contains(query))
+            .where((v) =>
+                query.isEmpty || v.shortName.toLowerCase().contains(query) || v.tag.contains(_msFilter.text.trim()))
             .toList();
         return Column(
           children: [
@@ -2088,14 +2655,17 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         IconButton(
-                          icon: const Icon(Icons.play_circle_outline, size: 18),
+                          icon: Icon(
+                            _previewing == v.shortName ? Icons.hourglass_top : Icons.play_circle_outline,
+                            size: 18,
+                          ),
                           tooltip: '试听',
                           onPressed: () => _preview(v.shortName),
                         ),
                         TextButton(onPressed: () => _use(v.shortName), child: const Text('使用')),
                       ],
                     ),
-                    onTap: () => _use(v.shortName),
+                    onTap: () => _preview(v.shortName),
                   );
                 },
               ),
@@ -2109,8 +2679,8 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
             Row(
               children: [
                 Expanded(
-                  child: Text('已保存 ${saved.length} 个发音人，点模型 ID 可直接填入',
-                      style: TextStyle(fontSize: 11.5, color: Colors.black45)),
+                  child: Text('已保存 ${saved.length} 个发音人；点条目先试听，再点「使用」',
+                      style: const TextStyle(fontSize: 11.5, color: Colors.black45)),
                 ),
                 TextButton.icon(
                   onPressed: _loadingModels ? null : _queryFish,
@@ -2121,20 +2691,31 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
             ),
             if (_fishModels.isNotEmpty)
               SizedBox(
-                height: 110,
-                child: ListView(
-                  children: [
-                    for (final m in _fishModels)
-                      ListTile(
-                        dense: true,
-                        title: Text(asString(m['title']), style: const TextStyle(fontSize: 12)),
-                        subtitle: Text(asString(m['id']), style: const TextStyle(fontSize: 9.5)),
-                        onTap: () {
-                          setState(() => _customVoice.text = asString(m['id']));
-                          _use(asString(m['id']));
-                        },
+                height: 132,
+                child: ListView.builder(
+                  itemCount: _fishModels.length,
+                  itemBuilder: (_, i) {
+                    final m = _fishModels[i];
+                    final id = asString(m['id']);
+                    return ListTile(
+                      dense: true,
+                      title: Text(asString(m['title']), style: const TextStyle(fontSize: 12)),
+                      subtitle: Text('$id · ${asString(m['tags'])}',
+                          maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 9.5)),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: Icon(_previewing == id ? Icons.hourglass_top : Icons.play_circle_outline, size: 18),
+                            tooltip: '试听',
+                            onPressed: () => _preview(id),
+                          ),
+                          TextButton(onPressed: () => _use(id), child: const Text('使用')),
+                        ],
                       ),
-                  ],
+                      onTap: () => _preview(id),
+                    );
+                  },
                 ),
               ),
             Expanded(
@@ -2154,13 +2735,15 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               IconButton(
-                                icon: const Icon(Icons.play_circle_outline, size: 18),
+                                icon: Icon(
+                                    _previewing == v.voiceId ? Icons.hourglass_top : Icons.play_circle_outline,
+                                    size: 18),
                                 onPressed: () => _preview(v.voiceId),
                               ),
                               TextButton(onPressed: () => _use(v.voiceId), child: const Text('使用')),
                             ],
                           ),
-                          onTap: () => _use(v.voiceId),
+                          onTap: () => _preview(v.voiceId),
                         );
                       },
                     ),
@@ -2171,7 +2754,8 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('自定义引擎的音色由接口自己决定，直接填字符串即可', style: TextStyle(fontSize: 11.5)),
+            const Text('自定义引擎的音色由接口自己决定，直接填字符串即可（对应模板变量 {{voice}}）',
+                style: TextStyle(fontSize: 11.5)),
             const SizedBox(height: 8),
             TextField(
               controller: _customVoice,
@@ -2188,11 +2772,9 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
 }
 
 // ────────────────────────────── 设置 ──────────────────────────────
-
 class SettingsDialog extends StatefulWidget {
   final ReaderController controller;
   const SettingsDialog({super.key, required this.controller});
-
   @override
   State<SettingsDialog> createState() => _SettingsDialogState();
 }
@@ -2200,11 +2782,13 @@ class SettingsDialog extends StatefulWidget {
 class _SettingsDialogState extends State<SettingsDialog> {
   int _tab = 0;
   late String _engineId;
-
   ReaderController get c => widget.controller;
-
   late final TextEditingController _termCtrl;
   late final TextEditingController _closeCtrl;
+  late int _minLen;
+  late int _maxLen;
+  final ScrollController _logScroll = ScrollController();
+  bool _logFollow = true;
 
   @override
   void initState() {
@@ -2212,12 +2796,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
     _engineId = c.config.activeEngineId;
     _termCtrl = TextEditingController(text: c.config.rule.terminators);
     _closeCtrl = TextEditingController(text: c.config.rule.closers);
+    _minLen = c.config.rule.minLen;
+    _maxLen = c.config.rule.maxLen;
   }
 
   @override
   void dispose() {
     _termCtrl.dispose();
     _closeCtrl.dispose();
+    _logScroll.dispose();
     super.dispose();
   }
 
@@ -2230,11 +2817,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
     return AlertDialog(
       title: const Text('设置'),
       content: SizedBox(
-        width: 760,
-        height: 600,
+        width: math.min(760.0, screen.width - 80),
+        height: math.min(600.0, screen.height - 160),
         child: Column(
           children: [
             Row(
@@ -2270,7 +2858,6 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   // ── 引擎页 ──
-
   Widget _buildEngineTab() {
     final engines = c.config.engines;
     final selected = _firstOrNullOf(engines, (e) => e.id == _engineId);
@@ -2330,8 +2917,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
         Expanded(
           child: selected == null
               ? const Center(child: Text('选择一个引擎'))
+              // key 只用 id：切换类型时编辑器状态（草稿）保留，不再被重建清空
               : EngineEditor(
-                  key: ValueKey('${selected.id}-${selected.kind.name}-${selected.hashCode}'),
+                  key: ValueKey(selected.id),
                   controller: c,
                   config: selected,
                   onSaved: (cfg) {
@@ -2371,20 +2959,90 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   // ── 朗读页 ──
-
   Widget _buildReadingTab() {
-    final rule = c.config.rule;
+    final bitrate = normalizeBitrate(c.config.activeEngine?.bitrate ?? 64);
     return ListView(
       padding: const EdgeInsets.fromLTRB(4, 8, 12, 24),
       children: [
         const _SectionTitle('朗读'),
-        _slider('语速', c.config.speed, 0.5, 3.0, (v) => c.setSpeed(v), suffix: 'x'),
-        _slider('每句停顿', c.config.sentenceGapMs.toDouble(), 0, 1500, (v) => c.setSentenceGap(v.round()), suffix: 'ms'),
-        _slider('预读句数', c.config.prefetchDepth.toDouble(), 3, 10, (v) => c.setPrefetchDepth(v.round()), suffix: '句'),
+        // 松手才提交：拖动过程中不再每 tick 重启播放 + 清缓存 + 重新合成
+        _CommitSlider(
+          label: '语速',
+          value: c.config.speed,
+          min: 0.5,
+          max: 3.0,
+          decimals: 2,
+          suffix: 'x',
+          onCommit: (v) {
+            c.setSpeed(v);
+            setState(() {});
+          },
+        ),
+        _CommitSlider(
+          label: '每句停顿',
+          value: c.config.sentenceGapMs.toDouble(),
+          min: 0,
+          max: 2000,
+          suffix: 'ms',
+          onCommit: (v) {
+            c.setSentenceGap(v.round());
+            setState(() {});
+          },
+        ),
+        _CommitSlider(
+          label: '预读句数',
+          value: c.config.prefetchDepth.toDouble(),
+          min: 3,
+          max: 10,
+          suffix: '句',
+          onCommit: (v) {
+            c.setPrefetchDepth(v.round());
+            setState(() {});
+          },
+        ),
+        _CommitSlider(
+          label: '导出并发',
+          value: c.config.poolSize.toDouble(),
+          min: 1,
+          max: 16,
+          suffix: '线程',
+          onCommit: (v) {
+            c.setPoolSize(v.round());
+            setState(() {});
+          },
+        ),
+        Padding(
+          padding: const EdgeInsets.only(left: 2, top: 2, bottom: 6),
+          child: Text('预读只在播放时启动；导出并发是导出对话框的默认值，两者共用同一个请求闸门。',
+              style: TextStyle(fontSize: 10.5, color: Colors.black45)),
+        ),
+        const SizedBox(height: 6),
+        const _SectionTitle('音质（MP3 码率）'),
+        Row(
+          children: [
+            for (final b in audioBitrateChoices)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ChoiceChip(
+                  label: Text('$b kbps${b == 64 ? '（默认）' : ''}', style: const TextStyle(fontSize: 11.5)),
+                  selected: bitrate == b,
+                  onSelected: (_) {
+                    c.setAudioBitrate(b);
+                    setState(() {});
+                    _toast('音质已切换为 $b kbps');
+                  },
+                ),
+              ),
+            const Expanded(
+              child: Text('对当前引擎生效；导出时可单独指定',
+                  style: TextStyle(fontSize: 10.5, color: Colors.black45)),
+            ),
+          ],
+        ),
         const SizedBox(height: 8),
         const _SectionTitle('排版'),
         _slider('字号', c.config.fontSize, 12, 30, (v) => c.setTypography(fontSize: v), suffix: 'px'),
-        _slider('行距', c.config.lineHeight, 1.2, 2.6, (v) => c.setTypography(lineHeight: v), suffix: ''),
+        _slider('行距', c.config.lineHeight, 1.2, 2.6, (v) => c.setTypography(lineHeight: v), suffix: '', decimals: 2),
         Row(
           children: [
             Expanded(
@@ -2404,6 +3062,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 title: const Text('文字色随背景反转', style: TextStyle(fontSize: 12.5)),
+                subtitle: const Text('关闭后使用下方自选文字色', style: TextStyle(fontSize: 10)),
                 value: c.config.autoInvertText,
                 onChanged: (v) {
                   c.setTypography(autoInvert: v);
@@ -2429,6 +3088,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 controller: _termCtrl,
                 decoration: const InputDecoration(
                   labelText: '终止符',
+                  helperText: '英文句号已内置小数/缩写/URL 保护',
                   isDense: true,
                   border: OutlineInputBorder(),
                 ),
@@ -2448,20 +3108,46 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ],
         ),
         const SizedBox(height: 10),
-        _slider('最短句长', rule.minLen.toDouble(), 2, 40, (v) => rule.minLen = v.round(), suffix: '字'),
-        _slider('最长句长', rule.maxLen.toDouble(), 30, 400, (v) => rule.maxLen = v.round(), suffix: '字'),
-        Align(
-          alignment: Alignment.centerRight,
-          child: FilledButton(
-            onPressed: () {
-              rule.terminators = _termCtrl.text;
-              rule.closers = _closeCtrl.text;
-              c.applyRule(rule);
-              _toast('已按新规则重新断句');
-              setState(() {});
-            },
-            child: const Text('应用并重新断句'),
-          ),
+        _slider('最短句长', _minLen.toDouble(), 2, 40, (v) => _minLen = v.round(), suffix: '字'),
+        _slider('最长句长', _maxLen.toDouble(), 30, 400, (v) => _maxLen = v.round(), suffix: '字'),
+        Row(
+          children: [
+            TextButton(
+              onPressed: () {
+                setState(() {
+                  _termCtrl.text = SentenceRule.defaultTerminators;
+                  _closeCtrl.text = SentenceRule.defaultClosers;
+                  _minLen = 6;
+                  _maxLen = 140;
+                });
+              },
+              child: const Text('恢复默认', style: TextStyle(fontSize: 12)),
+            ),
+            const Spacer(),
+            FilledButton(
+              onPressed: () {
+                // 用本地草稿构造新规则，不再原地改活配置
+                final rule = SentenceRule(
+                  terminators: _termCtrl.text.isEmpty ? SentenceRule.defaultTerminators : _termCtrl.text,
+                  closers: _closeCtrl.text,
+                  minLen: _minLen,
+                  maxLen: _maxLen,
+                  mergeShort: c.config.rule.mergeShort,
+                );
+                c.applyRule(rule);
+                _toast('已按新规则重新断句');
+                setState(() {});
+              },
+              child: const Text('应用并重新断句'),
+            ),
+          ],
+        ),
+        const Divider(height: 24),
+        const _SectionTitle('快捷键'),
+        const Text(
+          '空格 播放/暂停 · ← / → 上一句/下一句 · Ctrl+F 聚焦搜索 · Ctrl+O 打开文件 · Ctrl+B 添加书签\n'
+          '（输入框内打字时快捷键自动让位）',
+          style: TextStyle(fontSize: 11, color: Colors.black54, height: 1.6),
         ),
       ],
     );
@@ -2474,6 +3160,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     double max,
     ValueChanged<double> onChange, {
     String suffix = '',
+    int decimals = 0,
   }) {
     return Row(
       children: [
@@ -2492,7 +3179,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
         SizedBox(
           width: 62,
           child: Text(
-            '${value.toStringAsFixed(max <= 3.2 && min >= 0.4 ? 2 : 0)}$suffix',
+            '${value.toStringAsFixed(decimals)}$suffix',
             textAlign: TextAlign.right,
             style: const TextStyle(fontSize: 11.5),
           ),
@@ -2525,9 +3212,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 ),
               ),
               const SizedBox(width: 8),
-              Expanded(
-                child: Text('$label ${hexOf(value)}', style: const TextStyle(fontSize: 11.5)),
-              ),
+              Expanded(child: Text('$label ${hexOf(value)}', style: const TextStyle(fontSize: 11.5))),
             ],
           ),
         ),
@@ -2536,15 +3221,39 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   // ── 数据页 ──
-
   Widget _buildDataTab() {
     return ListView(
       padding: const EdgeInsets.all(12),
       children: [
         const _SectionTitle('存储'),
         _kv('数据目录', AppPaths.root.path),
-        _kv('运行模式', AppPaths.portable ? '绿色版（数据在 exe 同级）' : '用户目录（exe 目录不可写）'),
-        _kv('解析缓存', '${formatFileSize(BookCache.totalBytes())} · 最多 ${BookCache.maxBooks} 本'),
+        _kv('运行模式', AppPaths.portable ? '绿色版（数据在 exe 同级 tts_data）' : '用户目录（exe 目录不可写）'),
+        _kv('书籍存放', '直接读取原始路径，不复制图书本体；书架只记录路径与进度'),
+        _kv('解析缓存', '${formatFileSize(BookCache.totalBytes())} · 最多 ${BookCache.maxBooks} 本 / '
+            '${formatFileSize(BookCache.maxTotalBytes)}'),
+        _kv('日志保留', '按天分文件，单文件 4MB 轮转，自动清理 14 天前的日志'),
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: Colors.orange.withAlpha(24),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: Colors.orange.withAlpha(70)),
+          ),
+          child: const Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.warning_amber_outlined, size: 16, color: Colors.orange),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '配置备份里包含 Fish / 自定义引擎的 API Key（明文）。分享给别人前请先删掉密钥字段。',
+                  style: TextStyle(fontSize: 11, height: 1.5),
+                ),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 10),
         Wrap(
           spacing: 10,
@@ -2569,6 +3278,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 if (path == null) return;
                 try {
                   await c.importBackup(File(path).readAsStringSync());
+                  _engineId = c.config.activeEngineId;
+                  _termCtrl.text = c.config.rule.terminators;
+                  _closeCtrl.text = c.config.rule.closers;
+                  _minLen = c.config.rule.minLen;
+                  _maxLen = c.config.rule.maxLen;
                   _toast('已恢复配置');
                   setState(() {});
                 } catch (e) {
@@ -2582,7 +3296,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
               onPressed: () {
                 c.clearBookCache();
                 setState(() {});
-                _toast('解析缓存已清理');
+                _toast('解析缓存已清理（不影响原书文件）');
               },
               icon: const Icon(Icons.cleaning_services_outlined, size: 16),
               label: const Text('清理解析缓存'),
@@ -2619,7 +3333,6 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   // ── 日志页 ──
-
   Widget _buildLogTab() {
     return Column(
       children: [
@@ -2641,6 +3354,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 ConfigStore.instance.scheduleSave();
                 setState(() {});
               },
+            ),
+            const SizedBox(width: 10),
+            FilterChip(
+              label: const Text('自动滚到底', style: TextStyle(fontSize: 11)),
+              selected: _logFollow,
+              onSelected: (v) => setState(() => _logFollow = v),
             ),
             const Spacer(),
             TextButton.icon(
@@ -2678,12 +3397,25 @@ class _SettingsDialogState extends State<SettingsDialog> {
             valueListenable: AppLogger.revision,
             builder: (_, __, ___) {
               final lines = AppLogger.tail(400);
+              if (_logFollow) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted || !_logScroll.hasClients) return;
+                  _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
+                });
+              }
               return Scrollbar(
+                controller: _logScroll,
                 child: ListView.builder(
+                  controller: _logScroll,
                   itemCount: lines.length,
                   itemBuilder: (_, i) => SelectableText(
                     lines[i].text,
-                    style: const TextStyle(fontFamily: 'Consolas', fontSize: 10.5, height: 1.35),
+                    style: TextStyle(
+                      fontFamily: 'Consolas',
+                      fontSize: 10.5,
+                      height: 1.35,
+                      color: lines[i].level == 'E' ? Colors.redAccent : null,
+                    ),
                   ),
                 ),
               );
@@ -2695,27 +3427,25 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 }
 
-// ────────────────────────────── 引擎编辑器 ──────────────────────────────
-
+// ────────────────────────────── 引擎编辑器（草稿制） ──────────────────────────────
 class EngineEditor extends StatefulWidget {
   final ReaderController controller;
   final EngineConfig config;
   final ValueChanged<EngineConfig> onSaved;
-
   const EngineEditor({
     super.key,
     required this.controller,
     required this.config,
     required this.onSaved,
   });
-
   @override
   State<EngineEditor> createState() => _EngineEditorState();
 }
 
 class _EngineEditorState extends State<EngineEditor> {
-  EngineConfig get _draft => widget.config;
-
+  /// 关键修复：编辑的是克隆出来的草稿，不点「保存并应用」就直接关掉，
+  /// 不会污染活配置（旧版 _draft => widget.config 是原地改，取消形同虚设）。
+  late EngineConfig _draft;
   late TextEditingController _name;
   late TextEditingController _host;
   late TextEditingController _port;
@@ -2728,10 +3458,12 @@ class _EngineEditorState extends State<EngineEditor> {
   late TextEditingController _newVoiceName;
   late TextEditingController _newVoiceId;
   int _headerEpoch = 0;
+  bool _testing = false;
 
   @override
   void initState() {
     super.initState();
+    _draft = widget.config.clone();
     _name = TextEditingController(text: _draft.name);
     _host = TextEditingController(text: _draft.route.host);
     _port = TextEditingController(text: '${_draft.route.port}');
@@ -2747,52 +3479,62 @@ class _EngineEditorState extends State<EngineEditor> {
 
   @override
   void dispose() {
-    for (final ctrl in [_name, _host, _port, _fishKey, _fishModel, _url, _timeout, _body, _fieldPath, _newVoiceName, _newVoiceId]) {
+    for (final ctrl in [
+      _name, _host, _port, _fishKey, _fishModel, _url, _timeout, _body, _fieldPath, _newVoiceName, _newVoiceId
+    ]) {
       ctrl.dispose();
     }
     super.dispose();
   }
 
   void _toast(String message) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message), duration: const Duration(seconds: 2), behavior: SnackBarBehavior.floating),
     );
   }
 
-  void _save() {
-    final draft = _draft
+  /// 文本框的值只有在保存/测试时才同步进草稿，测试用的就是你眼前看到的配置
+  void _syncDraft() {
+    _draft
       ..name = _name.text.trim().isEmpty ? _draft.name : _name.text.trim()
+      ..bitrate = normalizeBitrate(_draft.bitrate)
       ..route = NetworkRoute(
         mode: _draft.route.mode,
         host: _host.text.trim().isEmpty ? '127.0.0.1' : _host.text.trim(),
         port: int.tryParse(_port.text.trim()) ?? 7890,
       )
       ..fishKey = _fishKey.text.trim()
-      ..fishModel = _fishModel.text.trim();
-
-    draft.custom
+      ..fishModel = _fishModel.text.trim().isEmpty ? defaultFishModel : _fishModel.text.trim();
+    _draft.custom
       ..url = _url.text.trim()
-      ..timeoutSec = int.tryParse(_timeout.text.trim()) ?? 60
+      ..timeoutSec = (int.tryParse(_timeout.text.trim()) ?? 60).clamp(5, 300).toInt()
       ..body = _body.text
       ..fieldPath = _fieldPath.text.trim();
+  }
 
+  void _save() {
+    _syncDraft();
     final engines = widget.controller.config.engines;
-    final index = engines.indexWhere((e) => e.id == draft.id);
+    final index = engines.indexWhere((e) => e.id == _draft.id);
     if (index >= 0) {
-      engines[index] = draft;
+      engines[index] = _draft;
     } else {
-      engines.add(draft);
+      engines.add(_draft);
     }
     HttpClientFactory.invalidate();
     ConfigStore.instance.saveNow();
-    widget.onSaved(draft);
+    widget.onSaved(_draft);
     _toast('已保存，代理与连接池已刷新');
     setState(() {});
   }
 
   Future<void> _test() async {
+    _syncDraft();
+    setState(() => _testing = true);
     final result = await EngineFactory.create(_draft).test();
     if (!mounted) return;
+    setState(() => _testing = false);
     _toast('${result.success ? '成功' : '失败'} · ${result.latencyMs}ms · ${result.message}');
   }
 
@@ -2823,10 +3565,7 @@ class _EngineEditorState extends State<EngineEditor> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  Switch(
-                    value: draft.enabled,
-                    onChanged: (v) => setState(() => draft.enabled = v),
-                  ),
+                  Switch(value: draft.enabled, onChanged: (v) => setState(() => draft.enabled = v)),
                 ],
               ),
               const SizedBox(height: 10),
@@ -2843,11 +3582,15 @@ class _EngineEditorState extends State<EngineEditor> {
           child: Row(
             children: [
               OutlinedButton.icon(
-                onPressed: _test,
-                icon: const Icon(Icons.wifi_tethering, size: 16),
-                label: const Text('连通性测试'),
+                onPressed: _testing ? null : _test,
+                icon: Icon(_testing ? Icons.hourglass_top : Icons.wifi_tethering, size: 16),
+                label: Text(_testing ? '测试中…' : '连通性测试'),
               ),
-              const Spacer(),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text('未点保存直接关闭 = 放弃修改',
+                    style: TextStyle(fontSize: 10.5, color: Colors.black45)),
+              ),
               FilledButton(onPressed: _save, child: const Text('保存并应用')),
             ],
           ),
@@ -2879,9 +3622,9 @@ class _EngineEditorState extends State<EngineEditor> {
           SizedBox(width: 90, child: _field('端口', _port)),
         ],
         const SizedBox(width: 12),
-        Expanded(
+        const Expanded(
           child: Text(
-            '系统代理每 25 秒探测一次；连接池按路由复用',
+            '系统代理每 25 秒探测一次，变更自动换连接；本机 / 内网地址始终绕过代理',
             style: TextStyle(fontSize: 10.5, color: Colors.black45),
           ),
         ),
@@ -2889,8 +3632,23 @@ class _EngineEditorState extends State<EngineEditor> {
     );
   }
 
+  Widget _bitrateField(EngineConfig draft) {
+    return SizedBox(
+      width: 130,
+      child: DropdownButtonFormField<int>(
+        value: normalizeBitrate(draft.bitrate),
+        decoration: const InputDecoration(labelText: '音质', isDense: true, border: OutlineInputBorder()),
+        items: [
+          for (final b in audioBitrateChoices)
+            DropdownMenuItem(value: b, child: Text('$b kbps', style: const TextStyle(fontSize: 12))),
+        ],
+        onChanged: (v) => setState(() => draft.bitrate = normalizeBitrate(v ?? 64)),
+      ),
+    );
+  }
+
   Widget _msFields(EngineConfig draft) {
-    final voices = defaultMsVoices46;
+    const voices = defaultMsVoices46;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2913,23 +3671,13 @@ class _EngineEditorState extends State<EngineEditor> {
               ),
             ),
             const SizedBox(width: 10),
-            SizedBox(
-              width: 130,
-              child: DropdownButtonFormField<int>(
-                value: draft.bitrate >= 128 ? 128 : 64,
-                decoration: const InputDecoration(labelText: '码率', isDense: true, border: OutlineInputBorder()),
-                items: const [
-                  DropdownMenuItem(value: 64, child: Text('64 kbps', style: TextStyle(fontSize: 12))),
-                  DropdownMenuItem(value: 128, child: Text('128 kbps', style: TextStyle(fontSize: 12))),
-                ],
-                onChanged: (v) => setState(() => draft.bitrate = v ?? 64),
-              ),
-            ),
+            _bitrateField(draft),
           ],
         ),
         const SizedBox(height: 8),
         const Text(
-          '免 Key：启动时自动换取 Token（HMAC-SHA256 签名），Token 与所选路由绑定。',
+          '免 Key：自动换取 Token（HMAC-SHA256 签名），Token 与所选路由绑定；'
+          '欠费/语法类错误不重试，网络与限流才退避重试。',
           style: TextStyle(fontSize: 10.5, color: Colors.black45),
         ),
       ],
@@ -2972,8 +3720,16 @@ class _EngineEditorState extends State<EngineEditor> {
                 onChanged: (v) => setState(() => draft.fishLatency = v ?? 'normal'),
               ),
             ),
+            const SizedBox(width: 8),
+            _bitrateField(draft),
           ],
         ),
+        if (draft.fishFormat == 'wav')
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text('wav 无法拼成单个 MP3，导出时会自动中止；只在需要单句无损时选它。',
+                style: TextStyle(fontSize: 10.5, color: Colors.orange)),
+          ),
         const SizedBox(height: 12),
         Row(
           children: [
@@ -2981,12 +3737,13 @@ class _EngineEditorState extends State<EngineEditor> {
             const Spacer(),
             TextButton.icon(
               onPressed: () {
-                draft.voice = _newVoiceId.text.trim();
-                widget.controller.addVoice(
-                  draft.id,
-                  _newVoiceName.text.trim(),
-                  _newVoiceId.text.trim(),
-                );
+                final id = _newVoiceId.text.trim();
+                if (id.isEmpty) {
+                  _toast('请先填写模型 ID（reference_id）');
+                  return;
+                }
+                draft.voice = id;
+                widget.controller.addVoice(draft.id, _newVoiceName.text.trim(), id);
                 _newVoiceName.clear();
                 _newVoiceId.clear();
                 setState(() {});
@@ -3000,17 +3757,15 @@ class _EngineEditorState extends State<EngineEditor> {
           ListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
+            selected: draft.voice == v.voiceId,
             title: Text(v.name, style: const TextStyle(fontSize: 12)),
             subtitle: Text(v.voiceId, style: const TextStyle(fontSize: 9.5)),
-            leading: Icon(Icons.record_voice_over_outlined, size: 16),
+            leading: const Icon(Icons.record_voice_over_outlined, size: 16),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextButton(
-                  onPressed: () {
-                    draft.voice = v.voiceId;
-                    setState(() {});
-                  },
+                  onPressed: () => setState(() => draft.voice = v.voiceId),
                   child: const Text('选用'),
                 ),
                 IconButton(
@@ -3030,6 +3785,9 @@ class _EngineEditorState extends State<EngineEditor> {
             Expanded(child: _field('模型 ID（reference_id）', _newVoiceId)),
           ],
         ),
+        const SizedBox(height: 6),
+        const Text('连通性测试会用你当前选中的 reference_id 实测，而不是官方示例音色。',
+            style: TextStyle(fontSize: 10.5, color: Colors.black45)),
       ],
     );
   }
@@ -3084,10 +3842,9 @@ class _EngineEditorState extends State<EngineEditor> {
             const SizedBox(width: 8),
             Expanded(child: _field('请求 URL', _url)),
             const SizedBox(width: 8),
-            SizedBox(
-              width: 76,
-              child: _field('超时(s)', _timeout, onChanged: (v) => draft.custom.timeoutSec = int.tryParse(v) ?? 60),
-            ),
+            SizedBox(width: 76, child: _field('超时(s)', _timeout)),
+            const SizedBox(width: 8),
+            _bitrateField(draft),
           ],
         ),
         const SizedBox(height: 8),
@@ -3097,7 +3854,8 @@ class _EngineEditorState extends State<EngineEditor> {
           style: const TextStyle(fontFamily: 'Consolas', fontSize: 11.5),
           decoration: const InputDecoration(
             labelText: '请求体',
-            helperText: '变量：{{text}} {{text_json}} {{voice}} {{speed}} {{rate_percent}} {{rate_value}} {{api_key}} {{format}}',
+            helperText: '变量：{{text}} {{text_json}} {{text_url}} {{voice}} {{speed}} {{rate_percent}} '
+                '{{rate_value}} {{api_key}} {{format}} {{bitrate}}',
             helperMaxLines: 2,
             border: OutlineInputBorder(),
             isDense: true,
@@ -3145,40 +3903,35 @@ class _EngineEditorState extends State<EngineEditor> {
               label: const Text('加一行'),
             ),
             const Spacer(),
-            Text('支持 {{api_key}} 等变量', style: TextStyle(fontSize: 10.5, color: Colors.black45)),
+            const Text('请求头/URL 用原文变量，JSON 体自动转义',
+                style: TextStyle(fontSize: 10.5, color: Colors.black45)),
           ],
         ),
         KeyedSubtree(key: ValueKey('headers$_headerEpoch'), child: _headersEditor(draft)),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                style: const TextStyle(fontFamily: 'Consolas', fontSize: 11),
-                decoration: const InputDecoration(
-                  isDense: true,
-                  hintText: '粘贴 cURL（-X / -H / -d / --data-raw）',
-                  border: OutlineInputBorder(),
-                ),
-                onSubmitted: (value) {
-                  final parsed = CurlParser.parse(value);
-                  if (parsed == null) {
-                    _toast('没识别出 URL');
-                    return;
-                  }
-                  setState(() {
-                    draft.custom = parsed;
-                    _headerEpoch++;
-                    _url.text = parsed.url;
-                    _body.text = parsed.body;
-                    _fieldPath.text = parsed.fieldPath;
-                    _timeout.text = '${parsed.timeoutSec}';
-                  });
-                  _toast('已导入 cURL（${parsed.headers.length} 个请求头）');
-                },
-              ),
-            ),
-          ],
+        TextField(
+          style: const TextStyle(fontFamily: 'Consolas', fontSize: 11),
+          decoration: const InputDecoration(
+            isDense: true,
+            hintText: '粘贴 cURL 后回车导入（-X / -H / -d / --data-raw / --json）',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (value) {
+            final parsed = CurlParser.parse(value);
+            if (parsed == null) {
+              _toast('没识别出 URL');
+              return;
+            }
+            setState(() {
+              draft.custom = parsed;
+              _headerEpoch++;
+              _url.text = parsed.url;
+              _body.text = parsed.body;
+              _fieldPath.text = parsed.fieldPath;
+              _timeout.text = '${parsed.timeoutSec}';
+            });
+            _toast('已导入 cURL（${parsed.headers.length} 个请求头）');
+          },
         ),
       ],
     );
@@ -3225,7 +3978,8 @@ class _EngineEditorState extends State<EngineEditor> {
     );
   }
 
-  Widget _field(String label, TextEditingController controller, {bool obscure = false, ValueChanged<String>? onChanged}) {
+  Widget _field(String label, TextEditingController controller,
+      {bool obscure = false, ValueChanged<String>? onChanged}) {
     return TextField(
       controller: controller,
       obscureText: obscure,
@@ -3241,7 +3995,6 @@ class _EngineEditorState extends State<EngineEditor> {
 }
 
 // ────────────────────────────── 调色板 ──────────────────────────────
-
 Future<int?> pickColorDialog(BuildContext context, int initial) {
   return showDialog<int>(context: context, builder: (_) => ColorPickerDialog(initial: initial));
 }
@@ -3249,7 +4002,6 @@ Future<int?> pickColorDialog(BuildContext context, int initial) {
 class ColorPickerDialog extends StatefulWidget {
   final int initial;
   const ColorPickerDialog({super.key, required this.initial});
-
   @override
   State<ColorPickerDialog> createState() => _ColorPickerDialogState();
 }
@@ -3259,7 +4011,6 @@ class _ColorPickerDialogState extends State<ColorPickerDialog> {
   late double _g;
   late double _b;
   late TextEditingController _hex;
-
   static const List<int> _presets = [
     0xFFF6F1E7, 0xFFFFFDF5, 0xFFEDF3EC, 0xFFF2F4F7, 0xFFE8EEF5, 0xFF2B2B2B,
     0xFF1E1E1E, 0xFF23343B, 0xFF302A24, 0xFF3A3244, 0xFFFFD54F, 0xFF81C784,
@@ -3392,19 +4143,6 @@ class _ColorPickerDialogState extends State<ColorPickerDialog> {
           child: Text('${value.round()}', textAlign: TextAlign.right, style: const TextStyle(fontSize: 11)),
         ),
       ],
-    );
-  }
-}
-
-class _SectionTitle extends StatelessWidget {
-  final String text;
-  const _SectionTitle(this.text);
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6, top: 2),
-      child: Text(text, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
     );
   }
 }
