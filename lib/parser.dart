@@ -1,25 +1,22 @@
 // ============================================================================
 // parser.dart —— 解析层：EPUB / TXT / MD / DOCX 统一走「全文 + 字符区间」
 // 章节识别：MD 标题级别（#~######、setext）/ TXT 章回体（卷-章-节）/ EPUB 目录
-// 解析与缓存编解码全部在 isolate 里执行，不占用 UI 线程
+// 解析与缓存编解码全部在 isolate 里执行，不占用 UI 线程；
+// isolate 内的警告收集到 warnings，回到主 isolate 再落日志。
 // ============================================================================
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
-
 import 'package:archive/archive.dart';
 import 'package:charset/charset.dart';
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart' as xml;
-
 import 'core.dart';
 
 // ────────────────────────────── 数据模型 ──────────────────────────────
-
 class Sentence {
   /// 全文中的起止字符区间（左闭右开）
   final int start;
@@ -28,11 +25,8 @@ class Sentence {
 
   /// 运行期从全文切出来的文本；缓存里不存，避免体积翻倍
   final String text;
-
   const Sentence({required this.start, required this.end, required this.para, this.text = ''});
-
   Sentence withText(String value) => Sentence(start: start, end: end, para: para, text: value);
-
   factory Sentence.fromJson(dynamic raw) {
     if (raw is List) {
       return Sentence(
@@ -51,7 +45,6 @@ class Sentence {
   }
 
   List<int> toCompact() => [start, end, para];
-
   Map<String, dynamic> toJson() => {'start': start, 'end': end, 'para': para, 'text': text};
 }
 
@@ -60,9 +53,7 @@ class ChapterHint {
   final String title;
   final int level;
   final int offset;
-
   const ChapterHint({required this.title, required this.level, required this.offset});
-
   factory ChapterHint.fromJson(dynamic raw) {
     final m = asMap(raw);
     return ChapterHint(
@@ -79,8 +70,7 @@ class ChapterRef {
   final String title;
   final int start; // 段落下标
   final int end; // 段落下标（不含）
-  final int level; // 1=卷/部  2=章/回  3=节
-
+  final int level; // 1=卷/部  2=章/回  3=节 …… 最多 6 级
   const ChapterRef({required this.title, required this.start, required this.end, this.level = 2});
 }
 
@@ -100,6 +90,8 @@ class ParsedBook {
   final bool cached;
   final bool ephemeral;
 
+  /// isolate 内不能写主日志，警告先攒在这里，回主 isolate 再输出
+  final List<String> warnings;
   ParsedBook({
     required this.id,
     required this.title,
@@ -115,11 +107,18 @@ class ParsedBook {
     this.path = '',
     this.cached = false,
     this.ephemeral = false,
+    this.warnings = const <String>[],
   });
-
   int get totalChars => fullText.length;
   int get paragraphCount => paragraphStarts.length;
 
+  /// 标题段落集合：正文加粗判断 O(1)，不再每段扫一遍 chapters/hints
+  Set<int>? _titleParaCache;
+  Set<int> get titleParagraphs => _titleParaCache ??= <int>{
+        for (final ch in chapters)
+          if (ch.title.length <= 60) ch.start,
+      };
+  bool isChapterTitleParagraph(int para) => titleParagraphs.contains(para);
   int sentenceIndexAt(int offset) {
     if (sentences.isEmpty) return 0;
     var lo = 0;
@@ -147,13 +146,33 @@ class ParsedBook {
 
   int paragraphIndexAtOffset(int offset) => _paragraphIndexAtOffset(offset);
 
+  /// 段落原文区间（含段尾换行）：UI 用它渲染句间空白，点击映射也走同一套偏移
+  int paragraphCharStart(int index) {
+    if (paragraphStarts.isEmpty) return 0;
+    return paragraphStarts[index.clamp(0, paragraphStarts.length - 1).toInt()];
+  }
+
+  int paragraphCharEnd(int index) {
+    if (paragraphStarts.isEmpty) return 0;
+    final i = index.clamp(0, paragraphStarts.length - 1).toInt();
+    return i + 1 < paragraphStarts.length ? paragraphStarts[i + 1] : fullText.length;
+  }
+
+  /// 章节定位改二分：千章书不再每帧线性扫
   int chapterIndexAt(int offset) {
     if (chapters.isEmpty) return -1;
     final para = _paragraphIndexAtOffset(offset);
+    var lo = 0;
+    var hi = chapters.length - 1;
     var best = -1;
-    for (var i = 0; i < chapters.length; i++) {
-      if (chapters[i].start <= para) best = i;
-      if (para >= chapters[i].start && para < chapters[i].end) return i;
+    while (lo <= hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (chapters[mid].start <= para) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
     return best;
   }
@@ -221,7 +240,6 @@ class ParsedBook {
         'hints': chapterHints.map((e) => e.toJson()).toList(),
         'sent': sentences.map((e) => e.toCompact()).toList(),
       };
-
   static ParsedBook fromCacheJson(dynamic raw) {
     final m = asMap(raw);
     if (asInt(m['v']) != BookCache.schema) throw Exception('缓存版本不匹配');
@@ -306,7 +324,6 @@ class ParsedBook {
 }
 
 // ────────────────────────────── 编码识别 ──────────────────────────────
-
 String decodeBytes(Uint8List bytes) {
   if (bytes.isEmpty) return '';
   try {
@@ -347,7 +364,6 @@ String decodeBytes(Uint8List bytes) {
 }
 
 String _stripBom(String s) => s.startsWith('\uFEFF') ? s.substring(1) : s;
-
 String _decodeUtf16Bytes(Uint8List bytes, int offset, bool littleEndian) {
   final codes = <int>[];
   for (var i = offset; i + 1 < bytes.length; i += 2) {
@@ -372,15 +388,15 @@ String _decodeUtf16Bytes(Uint8List bytes, int offset, bool littleEndian) {
 }
 
 // ────────────────────────────── 断句 ──────────────────────────────
-
 List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRule rule) {
   final out = <Sentence>[];
-  final terminators = rule.terminators;
+  // 旧版默认终止符不含英文句号：静默迁移一次；用户自定义过的规则不动
+  var terminators = rule.terminators;
+  if (terminators == '。！？!?；;…') terminators = SentenceRule.defaultTerminators;
   final closers = rule.closers;
   final softBreaks = '，,、：: ';
   final minLen = rule.minLen;
   final maxLen = math.max(rule.maxLen, 20);
-
   int paraOf(int offset) {
     if (paragraphStarts.isEmpty) return 0;
     var lo = 0;
@@ -399,19 +415,64 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
   var start = -1;
   var i = 0;
   var lastPara = 0;
-
   void emit(int a, int b) {
     final s = _trimLeft(text, a, b);
     final e = _trimRight(text, a, b);
     if (e <= s) return;
-    final p = math.max(paraOf(s), lastPara);
-    lastPara = p;
-    out.add(Sentence(start: s, end: e, para: p, text: text.substring(s, e)));
+    final para = math.max(paraOf(s), lastPara);
+    lastPara = para;
+    out.add(Sentence(start: s, end: e, para: para, text: text.substring(s, e)));
+  }
+
+  bool isDigit(String c) {
+    final u = c.codeUnitAt(0);
+    return u >= 0x30 && u <= 0x39;
+  }
+
+  bool isAlpha(String c) {
+    final u = c.codeUnitAt(0);
+    return (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A);
+  }
+
+  const abbrevs = <String>{
+    'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'vs', 'etc', 'eg', 'ie',
+    'inc', 'ltd', 'co', 'corp', 'dept', 'univ', 'approx', 'fig', 'no', 'vol',
+    'pp', 'ed', 'trans', 'rev', 'gen', 'capt', 'lt', 'sgt',
+  };
+  // 英文句号保护：小数 3.14 / URL example.com / 缩写 Mr. / 单字母 initials J. R. R.
+  bool periodBreaks(int idx) {
+    if (idx + 1 < text.length) {
+      final n = text[idx + 1];
+      if (isDigit(n)) return false;
+      if (!_isWhitespace(n) &&
+          !closers.contains(n) &&
+          n != '"' &&
+          n != '\'' &&
+          !terminators.contains(n)) {
+        return false;
+      }
+    }
+    var k = idx - 1;
+    final sb = StringBuffer();
+    while (k >= 0 && sb.length < 8) {
+      final c = text[k];
+      if (isAlpha(c)) {
+        sb.write(c);
+        k--;
+      } else {
+        break;
+      }
+    }
+    final word = sb.toString().split('').reversed.join().toLowerCase();
+    if (word.length == 1) return false;
+    if (abbrevs.contains(word)) return false;
+    return true;
   }
 
   while (i < text.length) {
     final ch = text[i];
-    if (_isWhitespace(ch)) {
+    // 段落硬换行才是句子边界；普通空格/Tab 不再把英文切成单词
+    if (ch == '\n' || ch == '\r') {
       if (start >= 0) {
         emit(start, i);
         start = -1;
@@ -419,11 +480,20 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
       i++;
       continue;
     }
+    if (_isWhitespace(ch)) {
+      i++;
+      continue;
+    }
     if (start < 0) start = i;
-
     if (terminators.contains(ch)) {
+      if (ch == '.' && !periodBreaks(i)) {
+        i++;
+        continue;
+      }
       var e = i + 1;
+      // 收尾符不吞 whitespace：否则 "He said. \"Hello\"" 的开头引号会被粘到上一句
       while (e < text.length &&
+          !_isWhitespace(text[e]) &&
           (terminators.contains(text[e]) || closers.contains(text[e]) || text[e] == '"' || text[e] == '\'')) {
         e++;
       }
@@ -436,7 +506,6 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
       i = e;
       continue;
     }
-
     if (i - start >= maxLen) {
       final floor = start + maxLen ~/ 3;
       var cut = -1;
@@ -484,7 +553,6 @@ int _trimRight(String text, int a, int b) {
 }
 
 // ────────────────────────────── 标题识别 ──────────────────────────────
-
 class HeadingHit {
   final String title;
   final int level;
@@ -502,11 +570,9 @@ final RegExp _reSpecial = RegExp(
   r'^(序章|序言|楔子|引子|前言|后记|尾声|终章|大结局|番外(?:[一二三四五六七八九十0-9]+|[\s\u3000]+[^\r\n]{0,20})?|附录(?:[一二三四五六七八九十0-9]+|[\s\u3000]+[^\r\n]{0,20})?|作者的话|内容简介|简介)$',
 );
 final RegExp _reMdHeading = RegExp(r'^(#{1,6})[\s\u3000]*(.+)$');
-
 HeadingHit? detectHeading(String rawLine, {bool markdown = false}) {
   final line = rawLine.trim();
   if (line.isEmpty || line.length > 60) return null;
-
   if (markdown) {
     final m = _reMdHeading.firstMatch(line);
     if (m != null) {
@@ -520,7 +586,6 @@ HeadingHit? detectHeading(String rawLine, {bool markdown = false}) {
   if (plain.isEmpty) return null;
   // 句子中间带句末标点的，一律按正文处理，避免把正文首行误判成章节
   if (RegExp(r'[。！？!?]').hasMatch(plain) && !_reSpecial.hasMatch(plain)) return null;
-
   if (_reVolume.hasMatch(plain)) return HeadingHit(plain, 1);
   if (_reChapter.hasMatch(plain)) return HeadingHit(plain, 2);
   if (_reSection.hasMatch(plain)) return HeadingHit(plain, 3);
@@ -549,12 +614,10 @@ String _stripInlineMarkdown(String text) {
 }
 
 // ────────────────────────────── 文本解析（TXT / MD） ──────────────────────────────
-
 class TextParseResult {
   final String text;
   final List<int> paragraphStarts;
   final List<ChapterHint> hints;
-
   TextParseResult(this.text, this.paragraphStarts, this.hints);
 }
 
@@ -562,7 +625,6 @@ TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool mar
   final buf = StringBuffer();
   final starts = <int>[];
   final hints = <ChapterHint>[];
-
   void addParagraph(String text) {
     final t = text.trim();
     if (t.isEmpty) return;
@@ -576,7 +638,6 @@ TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool mar
   var inCode = false;
   var inFront = false;
   var frontDone = !markdown;
-
   void flushPending() {
     if (pending.isEmpty) return;
     addParagraph(pending.toString());
@@ -586,7 +647,6 @@ TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool mar
   for (var i = 0; i < lines.length; i++) {
     final rawLine = lines[i];
     final line = rawLine.trim();
-
     // YAML front matter：首个非空行是 --- 就一直跳到下一个 ---
     if (!frontDone) {
       if (line.isEmpty) continue;
@@ -601,18 +661,15 @@ TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool mar
       if (line == '---') inFront = false;
       continue;
     }
-
     if (markdown && line.startsWith('```')) {
       inCode = !inCode;
       continue;
     }
     if (inCode) continue;
-
     if (line.isEmpty) {
       flushPending();
       continue;
     }
-
     // setext 标题：文字 + ===/--- 下划线
     if (markdown && i + 1 < lines.length) {
       final next = lines[i + 1].trim();
@@ -627,7 +684,6 @@ TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool mar
         continue;
       }
     }
-
     final hit = detectHeading(rawLine, markdown: markdown);
     if (hit != null) {
       flushPending();
@@ -635,18 +691,14 @@ TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool mar
       hints.add(ChapterHint(title: hit.title, level: hit.level, offset: starts.last));
       continue;
     }
-
     // 表格分隔线
     if (line.startsWith('|') && RegExp(r'^\|[\s:\-|]+\|?$').hasMatch(line)) continue;
-
     final cleaned = markdown ? _stripInlineMarkdown(line) : line;
     if (cleaned.isEmpty) continue;
-
     if (pending.isEmpty) {
       pending.write(cleaned);
       continue;
     }
-
     final prev = pending.toString();
     final isBlockStart = markdown && _isMarkdownBlockStart(rawLine);
     // 没有终止符且两行都不算短 → 认为是同一个段落的硬换行，接上
@@ -661,7 +713,6 @@ TextParseResult parsePlainText(String raw, SentenceRule rule, {required bool mar
     }
   }
   flushPending();
-
   return TextParseResult(buf.toString(), starts, hints);
 }
 
@@ -683,7 +734,6 @@ String _joinText(String prev, String next) {
 }
 
 // ────────────────────────────── EPUB ──────────────────────────────
-
 class _XhtmlExtractor {
   final StringBuffer _full = StringBuffer();
   final StringBuffer _cur = StringBuffer();
@@ -691,14 +741,10 @@ class _XhtmlExtractor {
   final List<int> paraStarts = [];
   final List<ChapterHint> headings = [];
   final Map<String, int> anchors = {};
-
   int _headingLevel = 0;
   bool _lastWasHeading = false;
-
   _XhtmlExtractor(this.baseOffset);
-
   int get offsetNow => baseOffset + _full.length + _cur.length;
-
   void _flush() {
     final text = _cur.toString().trim();
     _cur.clear();
@@ -712,7 +758,7 @@ class _XhtmlExtractor {
     _full.write(text);
     _full.write('\n');
     if (_lastWasHeading) {
-      headings.add(ChapterHint(title: text, level: _headingLevel.clamp(1, 3).toInt(), offset: start));
+      headings.add(ChapterHint(title: text, level: _headingLevel.clamp(1, 6).toInt(), offset: start));
     }
     _lastWasHeading = false;
     _headingLevel = 0;
@@ -733,16 +779,13 @@ class _XhtmlExtractor {
       return;
     }
     if (node is! xml.XmlElement) return;
-
     final tag = node.name.local.toLowerCase();
     if (tag == 'script' || tag == 'style') return;
-
     // 目录锚点：给每个带 id 的元素打点
     final id = node.getAttribute('id');
     if (id != null && id.isNotEmpty) {
       anchors.putIfAbsent(id, () => offsetNow);
     }
-
     final headingMatch = RegExp(r'^h([1-6])$').firstMatch(tag);
     if (headingMatch != null) {
       _flush();
@@ -754,12 +797,10 @@ class _XhtmlExtractor {
       _flush();
       return;
     }
-
     if (tag == 'br') {
       _flush();
       return;
     }
-
     const blockTags = {
       'p', 'div', 'li', 'section', 'article', 'blockquote', 'tr', 'td', 'dd', 'dt', 'title', 'hgroup'
     };
@@ -771,7 +812,6 @@ class _XhtmlExtractor {
       _flush();
       return;
     }
-
     for (final child in node.children) {
       walk(child);
     }
@@ -798,10 +838,9 @@ class _EpubParser {
   final List<_TocEntry> toc = [];
   final Map<String, int> anchorOffsets = {}; // 'path#frag' -> 全局偏移
   final Map<String, int> fileBase = {}; // path -> 全局偏移
+  final List<String> warnings = [];
   String opfDir = '';
-
   _EpubParser(Uint8List bytes) : archive = ZipDecoder().decodeBytes(bytes, verify: false);
-
   ArchiveFile? _find(String path) {
     for (final f in archive.files) {
       if (f.name.toLowerCase() == path.toLowerCase()) return f;
@@ -820,12 +859,18 @@ class _EpubParser {
 
   String _resolve(String dir, String href) {
     final h = href.split('#').first.trim();
-    final joined = p.url.join(dir, Uri.decodeFull(h));
+    String decoded;
+    try {
+      decoded = Uri.decodeFull(h);
+    } catch (_) {
+      decoded = h; //  malformed % 序列不能拖垮整本书
+    }
+    final joined = p.url.join(dir, decoded);
     final normalized = p.url.normalize(joined);
     return normalized.startsWith('/') ? normalized.substring(1) : normalized;
   }
 
-  ParsedBook parse(SentenceRule rule, String id, String title, String fingerprint) {
+  ParsedBook parse(SentenceRule rule, String id, String title, String fingerprint, String path) {
     String? opfPath;
     for (final file in archive.files) {
       if (file.isFile && file.name.toLowerCase().endsWith('.opf')) {
@@ -838,12 +883,10 @@ class _EpubParser {
     final opfFile = _archiveFile(archive, opfPath);
     if (opfFile == null) throw Exception('OPF 读取失败');
     final root = xml.XmlDocument.parse(decodeBytes(opfFile.content)).rootElement;
-
     String? coverId;
     for (final meta in root.findAllElements('meta')) {
       if (meta.getAttribute('name') == 'cover') coverId = meta.getAttribute('content');
     }
-
     for (final item in root.findAllElements('item')) {
       final mid = item.getAttribute('id') ?? '';
       final href = item.getAttribute('href') ?? '';
@@ -857,7 +900,6 @@ class _EpubParser {
         // 封面只记录，不参与朗读
       }
     }
-
     final spineNodes = root.findAllElements('itemref');
     for (final ref in spineNodes) {
       final idref = ref.getAttribute('idref');
@@ -868,9 +910,7 @@ class _EpubParser {
       if (!spine.contains(href)) spine.add(href);
     }
     if (spine.isEmpty) throw Exception('EPUB spine 为空，无法定位正文');
-
     _readToc(root);
-
     final buffer = StringBuffer();
     final paraStarts = <int>[];
     final docHeadings = <ChapterHint>[];
@@ -879,7 +919,6 @@ class _EpubParser {
       final path = entry.href.split('#').first;
       tocTitlesByFile.putIfAbsent(path, () => entry.title);
     }
-
     for (final path in spine) {
       final file = _find(path);
       if (file == null) continue;
@@ -891,12 +930,12 @@ class _EpubParser {
         extractor.walk(xml.XmlDocument.parse(xhtml));
       } catch (e) {
         // 违例 XHTML 不能拖垮整本书：清洗 + 转义后再兜底一次
-        AppLogger.debug('XHTML 解析失败，转纯文本兜底', '$path :: $e');
+        warnings.add('XHTML 解析失败，转纯文本兜底：$path :: $e');
         try {
           final plain = _escapeXml(_stripTags(xhtml));
           extractor.walk(xml.XmlDocument.parse('<body><p>$plain</p></body>'));
         } catch (e2) {
-          AppLogger.debug('兜底解析依旧失败，跳过该文件', '$path :: $e2');
+          warnings.add('兜底解析依旧失败，跳过该文件：$path :: $e2');
           continue;
         }
       }
@@ -913,13 +952,10 @@ class _EpubParser {
       buffer.write(textOut);
       if (textOut.isNotEmpty && !textOut.endsWith('\n')) buffer.write('\n');
     }
-
     final text = buffer.toString();
     if (text.trim().isEmpty) throw Exception('EPUB 正文为空（可能全是图片）');
-
     final hints = _collectHints(docHeadings, tocTitlesByFile);
     final sentences = splitSentences(text, paraStarts, rule);
-
     return ParsedBook(
       id: id,
       title: title,
@@ -932,6 +968,8 @@ class _EpubParser {
       rule: rule,
       ruleSign: rule.signature,
       fingerprint: fingerprint,
+      path: path,
+      warnings: warnings,
     );
   }
 
@@ -946,7 +984,7 @@ class _EpubParser {
         if (frag.isNotEmpty) offset = anchorOffsets['$path#$frag'] ?? -1;
         if (offset < 0) offset = anchorOffsets[path] ?? fileBase[path] ?? -1;
         if (offset < 0) continue;
-        result.add(ChapterHint(title: entry.title, level: entry.level.clamp(1, 3).toInt(), offset: offset));
+        result.add(ChapterHint(title: entry.title, level: entry.level.clamp(1, 6).toInt(), offset: offset));
       }
     }
     if (result.length < 2 && docHeadings.length >= 2) {
@@ -992,16 +1030,19 @@ class _EpubParser {
         }
       }
     } catch (e) {
-      AppLogger.debug('导航目录解析失败', '$e');
+      warnings.add('导航目录解析失败：$e');
       return;
     }
     if (tocNav == null) return;
     final dir = p.url.dirname(path);
     for (final listChild in tocNav.children) {
-      if (listChild is xml.XmlElement && _walkNav(listChild, dir, 1)) break;
+      // 从 0 起算：遇到 ol/ul 才 +1，顶层列表即第 1 级
+      if (listChild is xml.XmlElement && _walkNav(listChild, dir, 0)) break;
     }
   }
 
+  /// 修复：旧版递归时 level 原样传递，多层目录全被拍成一级。
+  /// 现在每进入一层 ol/ul 深度 +1，a 按当前深度记录。
   bool _walkNav(xml.XmlElement element, String dir, int level) {
     final tag = element.name.local.toLowerCase();
     if (tag == 'a') {
@@ -1010,13 +1051,14 @@ class _EpubParser {
       if (href != null && title.isNotEmpty) {
         final resolved = _resolve(dir, href);
         final full = href.contains('#') ? '$resolved#${href.split('#').last}' : resolved;
-        toc.add(_TocEntry(title, full, level.clamp(1, 3).toInt()));
+        toc.add(_TocEntry(title, full, level.clamp(1, 6).toInt()));
       }
       return false;
     }
+    final nextLevel = (tag == 'ol' || tag == 'ul') ? level + 1 : level;
     for (final child in element.children) {
       if (child is xml.XmlElement) {
-        if (_walkNav(child, dir, level)) return true;
+        if (_walkNav(child, dir, nextLevel)) return true;
       }
     }
     return false;
@@ -1028,20 +1070,46 @@ class _EpubParser {
     try {
       final doc = xml.XmlDocument.parse(decodeBytes(file.content));
       final dir = p.url.dirname(path);
-      for (final nav in doc.findAllElements('navPoint')) {
-        final texts = nav.findElements('text');
-        final contents = nav.findElements('content');
-        if (texts.isEmpty || contents.isEmpty) continue;
-        final label = texts.first.innerText.trim();
-        final src = contents.first.getAttribute('src');
-        if (label.isEmpty || src == null) continue;
-        final resolved = _resolve(dir, src);
-        final full = src.contains('#') ? '$resolved#${src.split('#').last}' : resolved;
-        toc.add(_TocEntry(label, full, 2));
+      final navMaps = doc.descendants
+          .whereType<xml.XmlElement>()
+          .where((e) => e.name.local == 'navMap')
+          .toList();
+      if (navMaps.isEmpty) {
+        // 兜底：没有 navMap 就按文档顺序拍平
+        for (final np in doc.descendants.whereType<xml.XmlElement>().where((e) => e.name.local == 'navPoint')) {
+          _addNcxEntry(np, dir, 1);
+        }
+        return;
+      }
+      for (final navMap in navMaps) {
+        for (final np in navMap.children.whereType<xml.XmlElement>().where((e) => e.name.local == 'navPoint')) {
+          _walkNcx(np, dir, 1);
+        }
       }
     } catch (e) {
-      AppLogger.debug('NCX 解析失败', '$e');
+      warnings.add('NCX 解析失败：$e');
     }
+  }
+
+  /// 修复：旧版 findAllElements('navPoint') 把嵌套拍平、全部记 level 2。
+  /// 现在递归遍历，子 navPoint 深度 +1，保留卷/章/节层级。
+  void _walkNcx(xml.XmlElement np, String dir, int level) {
+    _addNcxEntry(np, dir, level);
+    for (final child in np.children.whereType<xml.XmlElement>().where((e) => e.name.local == 'navPoint')) {
+      _walkNcx(child, dir, level + 1);
+    }
+  }
+
+  void _addNcxEntry(xml.XmlElement np, String dir, int level) {
+    final texts = np.children.whereType<xml.XmlElement>().where((e) => e.name.local == 'text');
+    final contents = np.children.whereType<xml.XmlElement>().where((e) => e.name.local == 'content');
+    if (texts.isEmpty || contents.isEmpty) return;
+    final label = texts.first.innerText.trim();
+    final src = contents.first.getAttribute('src');
+    if (label.isEmpty || src == null) return;
+    final resolved = _resolve(dir, src);
+    final full = src.contains('#') ? '$resolved#${src.split('#').last}' : resolved;
+    toc.add(_TocEntry(label, full, level.clamp(1, 6).toInt()));
   }
 }
 
@@ -1051,7 +1119,6 @@ String _escapeXml(String text) => text
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&apos;');
-
 String _stripTags(String xhtml) {
   var s = xhtml
       .replaceAll(RegExp(r'<(script|style)[\s\S]*?</\1>', caseSensitive: false), ' ')
@@ -1084,9 +1151,8 @@ ArchiveFile? _archiveFile(Archive archive, String name) {
 }
 
 // ────────────────────────────── DOCX ──────────────────────────────
-
 class _DocxParser {
-  ParsedBook parse(Uint8List bytes, SentenceRule rule, String id, String title, String fingerprint) {
+  ParsedBook parse(Uint8List bytes, SentenceRule rule, String id, String title, String fingerprint, String path) {
     final archive = ZipDecoder().decodeBytes(bytes, verify: false);
     final file = _archiveFile(archive, 'word/document.xml');
     if (file == null) throw Exception('DOCX 缺少 word/document.xml');
@@ -1094,7 +1160,6 @@ class _DocxParser {
     final buf = StringBuffer();
     final paraStarts = <int>[];
     final hints = <ChapterHint>[];
-
     // w:p 的限定名是 "w:p"，findAllElements('p') 永远匹配不到，必须按 localName 过滤
     for (final para in doc.descendants.whereType<xml.XmlElement>().where((e) => e.name.local == 'p')) {
       final sb = StringBuffer();
@@ -1123,12 +1188,11 @@ class _DocxParser {
       if (buf.isNotEmpty) buf.write('\n');
       paraStarts.add(buf.length);
       buf.write(t);
-      final hit = styleLevel > 0 ? HeadingHit(t, styleLevel.clamp(1, 3).toInt()) : detectHeading(t);
+      final hit = styleLevel > 0 ? HeadingHit(t, styleLevel.clamp(1, 6).toInt()) : detectHeading(t);
       if (hit != null) {
         hints.add(ChapterHint(title: hit.title, level: hit.level, offset: paraStarts.last));
       }
     }
-
     final text = buf.toString();
     return ParsedBook(
       id: id,
@@ -1142,19 +1206,18 @@ class _DocxParser {
       rule: rule,
       ruleSign: rule.signature,
       fingerprint: fingerprint,
+      path: path,
     );
   }
 }
 
 // ────────────────────────────── 缓存 ──────────────────────────────
-
 class BookCache {
-  static const int schema = 2;
+  /// schema 3：断句规则（英文句号/空格不切词）与目录层级修复后，旧缓存一律失效
+  static const int schema = 3;
   static const int maxBooks = 6;
   static const int maxTotalBytes = 120 * 1024 * 1024;
-
   static File fileOf(String id) => File(p.join(AppPaths.cacheBooks.path, '$id.json'));
-
   static List<Map<String, dynamic>> readIndex() {
     try {
       final f = AppPaths.cacheIndex;
@@ -1199,7 +1262,6 @@ class BookCache {
   }
 
   static String _esc(String s) => s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-
   static Future<ParsedBook?> load(String id) async {
     final f = fileOf(id);
     if (!f.existsSync()) return null;
@@ -1302,25 +1364,35 @@ class BookCache {
 }
 
 // ────────────────────────────── 解析入口 ──────────────────────────────
-
 class BookParser {
+  /// 直接读取真实路径的源文件，绝不复制图书本体；
+  /// 本地只存「解析缓存 JSON」（全文 + 句子区间 + 章节提示），可随时清理。
   static Future<ParsedBook> parseFile(String path, SentenceRule rule) async {
     final id = BookId.ofPath(path);
     final file = File(path);
     if (!file.existsSync()) throw Exception('文件不存在：$path');
     final size = file.lengthSync();
     final fingerprint = BookFingerprint.ofFile(path, size);
-
+    final watch = Stopwatch()..start();
     if (BookCache.isFresh(id, rule.signature, fingerprint)) {
       final cached = await BookCache.load(id);
       if (cached != null) {
         BookCache.touch(id);
+        AppLogger.info('命中解析缓存 ${cached.title}（${cached.sentences.length} 句 / ${formatFileSize(size)}）');
         return cached;
       }
     }
-
     final title = _titleOf(path);
     final book = await Isolate.run(() => _parseFileSync(path, rule, fingerprint, id, title));
+    // isolate 里攒的警告回到主 isolate 再写日志，排查 EPUB 兜底时能看到
+    for (final w in book.warnings) {
+      AppLogger.debug('解析提示[${book.format}]', w);
+    }
+    watch.stop();
+    AppLogger.info(
+      '解析完成 ${book.title} · ${book.format} · ${book.totalChars} 字 / '
+      '${book.sentences.length} 句 / ${book.chapters.length} 章 · ${watch.elapsedMilliseconds}ms',
+    );
     await BookCache.save(book);
     return book;
   }
@@ -1359,6 +1431,7 @@ class BookParser {
       fingerprint: book.fingerprint,
       path: book.path,
       ephemeral: book.ephemeral,
+      warnings: book.warnings,
     );
   }
 
@@ -1378,10 +1451,10 @@ class BookParser {
     final ext = p.extension(path).toLowerCase();
     final bytes = File(path).readAsBytesSync();
     if (ext == '.epub') {
-      return _EpubParser(bytes).parse(rule, id, title, fingerprint);
+      return _EpubParser(bytes).parse(rule, id, title, fingerprint, path);
     }
     if (ext == '.docx') {
-      return _DocxParser().parse(bytes, rule, id, title, fingerprint);
+      return _DocxParser().parse(bytes, rule, id, title, fingerprint, path);
     }
     final markdown = ext == '.md' || ext == '.markdown';
     final text = decodeBytes(bytes);
