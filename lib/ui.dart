@@ -11,6 +11,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
+import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import 'core.dart';
 import 'engine.dart';
@@ -28,11 +29,11 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   ReaderController get c => widget.controller;
 
-  final ScrollController _scroll = ScrollController();
-  final GlobalKey _readerKey = GlobalKey();
+  final ItemScrollController _itemScroll = ItemScrollController();
+  final ItemPositionsListener _itemPositions = ItemPositionsListener.create();
   final GlobalKey _outlineCurrentKey = GlobalKey();
-  final Map<int, GlobalKey> _paraKeys = <int, GlobalKey>{};
   final TextEditingController _searchCtrl = TextEditingController();
+  int _initialPara = 0;
 
   Map<int, List<int>> _byPara = <int, List<int>>{};
   String? _bookSign;
@@ -59,7 +60,6 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     c.removeListener(_onChanged);
     _searchDebounce?.cancel();
-    _scroll.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -101,7 +101,6 @@ class _HomePageState extends State<HomePage> {
 
   void _rebuildParagraphs() {
     _byPara = <int, List<int>>{};
-    _paraKeys.clear();
     _hitRanges = <int, List<List<int>>>{};
     _hitSource = null;
     final book = c.book;
@@ -109,37 +108,7 @@ class _HomePageState extends State<HomePage> {
     for (var i = 0; i < book.sentences.length; i++) {
       (_byPara[book.sentences[i].para] ??= <int>[]).add(i);
     }
-    _ensureKeysAround(c.player.index);
-  }
-
-  void _ensureKeysAroundPara(int para) {
-    final book = c.book;
-    if (book == null) return;
-    final keep = <int>{};
-    for (var k = math.max(0, para - 40); k < math.min(book.paragraphCount, para + 60); k++) {
-      keep.add(k);
-      _paraKeys.putIfAbsent(k, () => GlobalKey());
-    }
-    final drop = _paraKeys.keys.where((k) => !keep.contains(k)).toList();
-    for (final k in drop) {
-      _paraKeys.remove(k);
-    }
-  }
-
-  /// 段落定向缓存 GlobalKey：只维护当前句附近一段窗口，避免几千个 key 抖动
-  void _ensureKeysAround(int index) {
-    final book = c.book;
-    if (book == null || book.sentences.isEmpty) return;
-    final center = book.sentences[index.clamp(0, book.sentences.length - 1).toInt()].para;
-    final keep = <int>{};
-    for (var p = math.max(0, center - 40); p < math.min(book.paragraphCount, center + 60); p++) {
-      keep.add(p);
-      _paraKeys.putIfAbsent(p, () => GlobalKey());
-    }
-    final drop = _paraKeys.keys.where((k) => !keep.contains(k)).toList();
-    for (final k in drop) {
-      _paraKeys.remove(k);
-    }
+    _initialPara = book.paragraphOfSentence(c.player.index);
   }
 
   Map<int, List<List<int>>> _hitsFor() {
@@ -161,94 +130,41 @@ class _HomePageState extends State<HomePage> {
     return map;
   }
 
+  /// 章节 / 命中 / 播放位置统一走 ItemScrollController：
+  /// 直接按「段落下标」定位，不再靠 GlobalKey + 估算滚动，远距离跳转也不会错行。
+  void _jumpToParagraph(int para, {double align = 0.3, bool animate = true}) {
+    final book = c.book;
+    if (book == null || book.paragraphCount == 0) return;
+    final target = para.clamp(0, book.paragraphCount - 1).toInt();
+    if (!_itemScroll.isAttached) return;
+    if (animate) {
+      _itemScroll.scrollTo(
+        index: target,
+        alignment: align,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    } else {
+      _itemScroll.jumpTo(index: target, alignment: align);
+    }
+  }
+
   void _scrollToCurrent() {
     final book = c.book;
     if (book == null || book.sentences.isEmpty) return;
-    final para = book.sentences[c.player.index.clamp(0, book.sentences.length - 1).toInt()].para;
-    _scrollToParagraph(para);
+    final para = book.paragraphOfSentence(c.player.index);
+    // 当前段已经在视野里就不动，避免每读一句都重新居中导致画面抖动
+    for (final p in _itemPositions.itemPositions.value) {
+      if (p.index == para) return;
+    }
+    _jumpToParagraph(para, align: 0.32);
   }
 
-  void _scrollToParagraph(int para, {double align = 0.42, bool animate = true}) {
-    final book = c.book;
-    if (book == null) return;
-    _ensureKeysAroundPara(para);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final ctx = _paraKeys[para]?.currentContext;
-      if (ctx != null) {
-        Scrollable.ensureVisible(ctx,
-            alignment: align, duration: Duration(milliseconds: animate ? 260 : 0));
-        return;
-      }
-      if (!_scroll.hasClients) return;
-      final max = _scroll.position.maxScrollExtent;
-      if (max <= 0) return;
-      final frac = para / math.max(1, book.paragraphCount - 1);
-      _scroll.jumpTo((max * frac).clamp(0.0, max).toDouble());
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final ctx2 = _paraKeys[para]?.currentContext;
-        if (ctx2 != null) {
-          Scrollable.ensureVisible(ctx2, alignment: align, duration: const Duration(milliseconds: 200));
-        }
-      });
-    });
-  }
-
-  /// 命中定位：先滚到段落，再用 TextPainter 算出命中所在行的相对位置
-  void _scrollToHit(SearchHit hit, {int attempt = 0}) {
+  void _scrollToHit(SearchHit hit) {
     final book = c.book;
     if (book == null || book.sentences.isEmpty) return;
-    final para = book.sentences[hit.sentence.clamp(0, book.sentences.length - 1).toInt()].para;
-    _ensureKeysAround(hit.sentence);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final ctx = _paraKeys[para]?.currentContext;
-      final vp = _readerKey.currentContext?.findRenderObject();
-      if (ctx == null || vp is! RenderBox || !_scroll.hasClients) {
-        if (attempt >= 3) return;
-        _scrollToParagraph(para, animate: attempt == 0);
-        _scrollToHit(hit, attempt: attempt + 1);
-        return;
-      }
-      final ro = ctx.findRenderObject();
-      if (ro is! RenderBox) return;
-
-      var lineTop = 0.0;
-      final idxs = _byPara[para];
-      if (idxs != null && idxs.isNotEmpty) {
-        final sent = book.sentences[hit.sentence];
-        final a = (hit.start - sent.start).clamp(0, sent.text.length).toInt();
-        final z = (hit.end - sent.start).clamp(0, sent.text.length).toInt();
-        var before = 0;
-        for (final x in idxs) {
-          if (x == hit.sentence) break;
-          before += book.sentences[x].text.length;
-        }
-        final tp = TextPainter(
-          text: TextSpan(
-            style: TextStyle(
-              fontSize: c.config.fontSize,
-              height: c.config.lineHeight,
-              letterSpacing: 0.2,
-            ),
-            children: [for (final x in idxs) TextSpan(text: book.sentences[x].text)],
-          ),
-          textDirection: TextDirection.ltr,
-          textScaler: MediaQuery.textScalerOf(context),
-        )..layout(maxWidth: ro.size.width);
-        final boxes = tp.getBoxesForSelection(
-          TextSelection(baseOffset: before + a, extentOffset: before + z),
-        );
-        if (boxes.isNotEmpty) lineTop = boxes.first.top;
-        tp.dispose();
-      }
-
-      final dy = ro.localToGlobal(Offset.zero, ancestor: vp).dy;
-      final vh = _scroll.position.viewportDimension;
-      final target = (_scroll.offset + dy + lineTop - vh * 0.44).clamp(0.0, _scroll.position.maxScrollExtent).toDouble();
-      _scroll.animateTo(target, duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic);
-    });
+    final para = book.paragraphOfSentence(hit.sentence);
+    _jumpToParagraph(para, align: 0.28);
   }
 
   int? _sentenceAt(Offset local, double width, TextStyle style, List<TextSpan> spans, List<int> idxs) {
@@ -280,6 +196,7 @@ class _HomePageState extends State<HomePage> {
         _hitText = value.trim().isEmpty ? '' : '$count 处';
       });
       if (count == 0 && value.trim().isNotEmpty) _toast('没有找到「$value」');
+      if (count >= 2000) _toast('结果过多，只保留前 2000 处，请把关键词写长一点');
     });
   }
 
@@ -291,6 +208,7 @@ class _HomePageState extends State<HomePage> {
       if (value.trim().isNotEmpty) _toast('没有找到「$value」');
       return;
     }
+    if (count >= 2000) _toast('结果过多，只保留前 2000 处，请把关键词写长一点');
     final nearest = c.nearestHitIndex();
     c.gotoHit(nearest, autoplay: false);
     _afterHit();
@@ -309,7 +227,11 @@ class _HomePageState extends State<HomePage> {
   void _afterHit() {
     final hit = c.searchCursor >= 0 && c.searchCursor < c.searchHits.length ? c.searchHits[c.searchCursor] : null;
     if (hit != null) _scrollToHit(hit);
-    setState(() {});
+    setState(() {
+      if (c.searchHits.isNotEmpty && c.searchCursor >= 0) {
+        _hitText = '${c.searchCursor + 1}/${c.searchHits.length}';
+      }
+    });
   }
 
   void _showSearchResults() {
@@ -587,7 +509,7 @@ class _HomePageState extends State<HomePage> {
                             SizedBox(width: narrow ? 232 : 268, child: _buildSidePanel(narrow: narrow)),
                           if (!_sideOpen) _buildSideRail(),
                           Expanded(
-                            child: Container(key: _readerKey, child: _buildReader()),
+                            child: Container(child: _buildReader()),
                           ),
                         ],
                       );
@@ -1066,13 +988,14 @@ class _HomePageState extends State<HomePage> {
         rows.add(InkWell(
           key: active ? _outlineCurrentKey : null,
           onTap: () {
+            final ch = book.chapters[node.index];
             c.player.jumpTo(book.sentenceIndexAt(book.chapterCharStart(node.index)), autoplay: false);
-            _scrollToCurrent();
+            _jumpToParagraph(ch.start, align: 0.04);
             setState(() {});
           },
           child: Container(
             margin: const EdgeInsets.fromLTRB(6, 1, 6, 1),
-            padding: EdgeInsets.fromLTRB(4 + depth * 12, 5, 6, 5),
+            padding: EdgeInsets.fromLTRB(4 + math.min(depth, 4) * 11, 5, 6, 5),
             decoration: BoxDecoration(
               color: active ? Color(blendColor(c.config.highlightColor, c.config.bgColor, 0.45)) : null,
               borderRadius: BorderRadius.circular(5),
@@ -1134,7 +1057,7 @@ class _HomePageState extends State<HomePage> {
                   final ch = c.player.chapterIndex;
                   if (ch >= 0 && ch < book.chapters.length) {
                     c.player.jumpTo(book.sentenceIndexAt(book.chapterCharStart(ch)), autoplay: false);
-                    _scrollToCurrent();
+                    _jumpToParagraph(book.chapters[ch].start, align: 0.04);
                   }
                   setState(() {});
                 },
@@ -1175,7 +1098,9 @@ class _HomePageState extends State<HomePage> {
         return InkWell(
           onTap: () async {
             await c.openBookmark(b);
-            _scrollToCurrent();
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _scrollToCurrent();
+            });
             setState(() {});
           },
           child: Container(
@@ -1242,23 +1167,22 @@ class _HomePageState extends State<HomePage> {
       return Center(child: Text('解析中…', style: TextStyle(fontSize: 13, color: fg.withAlpha(150))));
     }
     final hits = _hitsFor();
-    return Scrollbar(
-      controller: _scroll,
-      child: ListView.builder(
-        controller: _scroll,
-        padding: EdgeInsets.fromLTRB(
-          math.max(24.0, (MediaQuery.sizeOf(context).width - 900) / 2),
-          18,
-          math.max(24.0, (MediaQuery.sizeOf(context).width - 900) / 2),
-          96,
-        ),
-        itemCount: book.paragraphCount,
-        itemBuilder: (context, i) => _buildParagraph(i, fg, hits),
+    final sideWidth = math.max(24.0, (MediaQuery.sizeOf(context).width - 900) / 2);
+    return ScrollablePositionedList.builder(
+      key: ValueKey('reader_${book.id}_${book.ruleSign}'),
+      itemCount: book.paragraphCount,
+      itemScrollController: _itemScroll,
+      itemPositionsListener: _itemPositions,
+      initialScrollIndex: _initialPara.clamp(0, math.max(0, book.paragraphCount - 1)).toInt(),
+      initialAlignment: 0.0,
+      padding: EdgeInsets.fromLTRB(sideWidth, 18, sideWidth, 96),
+      itemBuilder: (context, i) => LayoutBuilder(
+        builder: (ctx, cons) => _buildParagraph(i, fg, hits, cons.maxWidth),
       ),
     );
   }
 
-  Widget _buildParagraph(int pIndex, Color fg, Map<int, List<List<int>>> hits) {
+  Widget _buildParagraph(int pIndex, Color fg, Map<int, List<List<int>>> hits, double width) {
     final book = c.book!;
     final idxs = _byPara[pIndex] ?? const <int>[];
     if (idxs.isEmpty) return const SizedBox.shrink();
@@ -1340,9 +1264,7 @@ class _HomePageState extends State<HomePage> {
           GestureDetector(
             behavior: HitTestBehavior.translucent,
             onTapUp: (details) {
-              final box = _paraKeys[pIndex]?.currentContext?.findRenderObject();
-              if (box is! RenderBox) return;
-              final idx = _sentenceAt(details.localPosition, box.size.width - 6, paragraphStyle, spans, idxs);
+              final idx = _sentenceAt(details.localPosition, math.max(1.0, width - 6), paragraphStyle, spans, idxs);
               if (idx == null) return;
               c.player.jumpTo(idx);
               _scrollToCurrent();
@@ -1350,7 +1272,6 @@ class _HomePageState extends State<HomePage> {
             },
             onSecondaryTapUp: (details) => _showParagraphMenu(idxs.first, details.globalPosition),
             child: Container(
-              key: _paraKeys[pIndex],
               width: double.infinity,
               color: Colors.transparent,
               child: Text.rich(
@@ -1609,23 +1530,77 @@ class ExportDialog extends StatefulWidget {
 }
 
 class _ExportDialogState extends State<ExportDialog> {
-  late int _from;
-  late int _to;
+  int _mode = 0; // 0=按章节  1=自定义范围
+  int _chapter = 0;
+  int _from = 0;
+  int _to = 0;
   bool _running = false;
   bool _cancel = false;
   double _ratio = 0;
   String _message = '';
+  String _engineId = '';
+  String _voice = '';
+  double _speed = 1.0;
+  int _threads = 4;
+  int _elapsed = 0;
+  Timer? _ticker;
+  final TextEditingController _fromCtrl = TextEditingController();
+  final TextEditingController _toCtrl = TextEditingController();
+  final TextEditingController _voiceCtrl = TextEditingController();
 
   ReaderController get c => widget.controller;
+  int get _total => c.book?.sentences.length ?? 0;
+
+  EngineConfig? get _cfg => _firstOrNullOf(c.config.engines, (e) => e.id == _engineId) ??
+      (c.config.engines.isEmpty ? null : c.config.engines.first);
 
   @override
   void initState() {
     super.initState();
-    _from = c.player.index;
-    _to = (c.book?.sentences.length ?? 1) - 1;
+    final book = c.book;
+    _from = c.player.index.clamp(0, math.max(0, _total - 1)).toInt();
+    _to = math.max(_from, _total - 1);
+    _chapter = book == null ? 0 : math.max(0, book.chapterIndexAt(book.charOffsetOf(_from)));
+    final active = c.config.activeEngine ?? (c.config.engines.isEmpty ? null : c.config.engines.first);
+    _engineId = active?.id ?? '';
+    _voice = c.player.voice.trim().isNotEmpty ? c.player.voice : (active?.voice ?? '');
+    _speed = c.player.speed.clamp(0.75, 2.0).toDouble();
+    _threads = c.config.poolSize.clamp(1, 8).toInt();
+    _voiceCtrl.text = _voice;
+    _applyChapter();
   }
 
-  int get _total => c.book?.sentences.length ?? 0;
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    _fromCtrl.dispose();
+    _toCtrl.dispose();
+    _voiceCtrl.dispose();
+    super.dispose();
+  }
+
+  void _syncCtrls() {
+    _fromCtrl.text = '${_from + 1}';
+    _toCtrl.text = '${_to + 1}';
+  }
+
+  void _applyChapter() {
+    final book = c.book;
+    if (book == null || book.chapters.isEmpty) return;
+    final idx = _chapter.clamp(0, book.chapters.length - 1).toInt();
+    final range = book.chapterSentenceRange(idx);
+    _from = range.$1;
+    _to = range.$2;
+    _syncCtrls();
+  }
+
+  void _readCtrls() {
+    final a = int.tryParse(_fromCtrl.text.trim());
+    final b = int.tryParse(_toCtrl.text.trim());
+    if (a != null) _from = (a - 1).clamp(0, math.max(0, _total - 1)).toInt();
+    if (b != null) _to = (b - 1).clamp(0, math.max(0, _total - 1)).toInt();
+    if (_to < _from) _to = _from;
+  }
 
   int get _chars {
     final book = c.book;
@@ -1637,36 +1612,31 @@ class _ExportDialogState extends State<ExportDialog> {
     return sum;
   }
 
-  String get _fileName => c.exportFileName(fromIndex: _from, toIndex: _to);
-
-  void _pick(String mode) {
+  String? get _chapterLabel {
     final book = c.book;
-    if (book == null) return;
-    switch (mode) {
-      case 'fromHere':
-        _from = c.player.index;
-        _to = _total - 1;
-        break;
-      case 'chapter':
-        final chapter = c.player.chapterIndex;
-        if (chapter >= 0) {
-          _from = book.sentenceIndexAt(book.chapterCharStart(chapter));
-          _to = math.max(_from, book.sentenceIndexAt(math.max(0, book.chapterCharEnd(chapter) - 1)));
-        }
-        break;
-      case 'all':
-        _from = 0;
-        _to = _total - 1;
-        break;
-    }
-    setState(() {});
+    if (book == null || book.chapters.isEmpty) return null;
+    final idx = book.chapterIndexAt(book.charOffsetOf(_from));
+    if (idx < 0) return null;
+    return book.chapters[idx].title;
   }
+
+  String get _fileName => c.exportFileName(
+        fromIndex: _from,
+        toIndex: _to,
+        chapterLabel: _mode == 0 ? _chapterLabel : null,
+      );
 
   Future<void> _start() async {
     final book = c.book;
-    if (book == null) return;
+    if (book == null || book.sentences.isEmpty) return;
+    _readCtrls();
     if (_from > _to) {
       setState(() => _message = '起始句不能大于结束句');
+      return;
+    }
+    final cfg = _cfg;
+    if (cfg == null) {
+      setState(() => _message = '还没有配置引擎');
       return;
     }
     final path = await FilePicker.platform.saveFile(
@@ -1681,19 +1651,28 @@ class _ExportDialogState extends State<ExportDialog> {
       _running = true;
       _cancel = false;
       _ratio = 0;
+      _elapsed = 0;
       _message = '正在导出…';
+    });
+    _ticker?.cancel();
+    _ticker = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!mounted || !_running) return;
+      setState(() => _elapsed += 500);
     });
     try {
       final report = await c.exportMp3(
         outputPath: target,
         fromIndex: _from,
         toIndex: _to,
-        concurrency: c.config.poolSize,
+        concurrency: _threads,
+        engineOverride: EngineFactory.create(cfg),
+        voiceOverride: _voice.trim().isEmpty ? cfg.voice : _voice.trim(),
+        speedOverride: _speed,
         onProgress: (done, total, ratio) {
           if (!mounted) return;
           setState(() {
             _ratio = ratio;
-            _message = '已处理 $done/$total 句';
+            _message = '已合成 $done/$total 句';
           });
         },
         isCancelled: () => _cancel,
@@ -1703,12 +1682,13 @@ class _ExportDialogState extends State<ExportDialog> {
       setState(() {
         _running = false;
         if (report.cancelled) {
-          _message = '已取消，已写入 ${report.written} 句';
+          _message = '已取消，未生成文件';
         } else if (report.failed > 0) {
           _message = '完成 ${report.written}/${report.total} 句，失败 ${report.failed} 句'
               '（第 ${report.failedIndexes.take(5).map((e) => e + 1).join('、')}${report.failedIndexes.length > 5 ? '…' : ''} 句缺内容）';
         } else {
-          _message = '导出成功：${report.written} 句 / ${formatFileSize(report.bytes)}';
+          _message = '导出成功：${report.written} 句 / ${formatFileSize(report.bytes)}'
+              '，耗时 ${(report.elapsed.inMilliseconds / 1000).toStringAsFixed(1)} 秒';
         }
       });
     } catch (e) {
@@ -1717,79 +1697,215 @@ class _ExportDialogState extends State<ExportDialog> {
         _running = false;
         _message = '导出失败：$e';
       });
+    } finally {
+      _ticker?.cancel();
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final fg = Color(contrastTextOn(c.config.bgColor));
+    final book = c.book;
+    final chapters = book?.chapters ?? const <ChapterRef>[];
+    final engines = c.config.engines;
+    final elapsedText = '${(_elapsed / 1000).toStringAsFixed(1)} 秒';
     return AlertDialog(
       title: const Text('导出 MP3'),
       content: SizedBox(
-        width: 520,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 8,
-              children: [
-                ActionChip(label: const Text('当前句 → 末尾'), onPressed: _running ? null : () => _pick('fromHere')),
-                ActionChip(label: const Text('本章'), onPressed: _running ? null : () => _pick('chapter')),
-                ActionChip(label: const Text('全文'), onPressed: _running ? null : () => _pick('all')),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text('起止句（第 ${_from + 1} 句 → 第 ${_to + 1} 句，共 $_total 句，约 $_chars 字）',
-                style: TextStyle(fontSize: 12, color: fg.withAlpha(160))),
-            Slider(
-              value: _from.toDouble().clamp(0.0, math.max(1, _total - 1).toDouble()).toDouble(),
-              min: 0,
-              max: math.max(1, _total - 1).toDouble(),
-              divisions: math.max(1, _total - 1),
-              label: '第 ${_from + 1} 句',
-              onChanged: _running
-                  ? null
-                  : (v) => setState(() {
-                        _from = v.round();
-                        if (_to < _from) _to = _from;
-                      }),
-            ),
-            Slider(
-              value: _to.toDouble().clamp(_from.toDouble(), math.max(1, _total - 1).toDouble()).toDouble(),
-              min: 0,
-              max: math.max(1, _total - 1).toDouble(),
-              divisions: math.max(1, _total - 1),
-              label: '第 ${_to + 1} 句',
-              onChanged: _running ? null : (v) => setState(() => _to = math.max(_from, v.round())),
-            ),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: fg.withAlpha(10),
-                borderRadius: BorderRadius.circular(6),
+        width: 560,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment<int>(value: 0, label: Text('按章节导出'), icon: Icon(Icons.menu_book, size: 16)),
+                  ButtonSegment<int>(value: 1, label: Text('自定义范围'), icon: Icon(Icons.tune, size: 16)),
+                ],
+                selected: <int>{_mode},
+                onSelectionChanged: _running
+                    ? null
+                    : (v) => setState(() {
+                          _mode = v.first;
+                          if (_mode == 0) _applyChapter();
+                        }),
               ),
-              child: Row(
+              const SizedBox(height: 12),
+              if (_mode == 0)
+                DropdownButtonFormField<int>(
+                  value: chapters.isEmpty ? null : _chapter.clamp(0, chapters.length - 1).toInt(),
+                  isExpanded: true,
+                  decoration: InputDecoration(
+                    labelText: '章节（共 ${chapters.length} 项）',
+                    border: const OutlineInputBorder(),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                  items: [
+                    for (var i = 0; i < chapters.length; i++)
+                      DropdownMenuItem<int>(
+                        value: i,
+                        child: Text('${chapters[i].title} · ${_chapterCount(i)} 句',
+                            maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+                      ),
+                  ],
+                  onChanged: _running
+                      ? null
+                      : (v) {
+                          setState(() {
+                            _chapter = v ?? 0;
+                            _applyChapter();
+                          });
+                        },
+                )
+              else
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _fromCtrl,
+                        enabled: !_running,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '起始句（1 起）',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        onChanged: (_) => setState(_readCtrls),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: _toCtrl,
+                        enabled: !_running,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '结束句（含）',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        onChanged: (_) => setState(_readCtrls),
+                      ),
+                    ),
+                  ],
+                ),
+              const SizedBox(height: 10),
+              Row(
                 children: [
-                  Icon(Icons.insert_drive_file_outlined, size: 16, color: fg.withAlpha(150)),
-                  const SizedBox(width: 8),
                   Expanded(
-                    child: Text(_fileName,
-                        maxLines: 2,
-                        style: TextStyle(fontSize: 11.5, color: fg.withAlpha(190))),
+                    flex: 3,
+                    child: DropdownButtonFormField<String>(
+                      value: engines.any((e) => e.id == _engineId) ? _engineId : null,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: '合成引擎',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: [
+                        for (final e in engines)
+                          DropdownMenuItem<String>(value: e.id, child: Text(e.name, style: const TextStyle(fontSize: 12))),
+                      ],
+                      onChanged: _running
+                          ? null
+                          : (v) => setState(() {
+                                _engineId = v ?? _engineId;
+                                final cfg = _cfg;
+                                if (cfg != null && _voiceCtrl.text.trim().isEmpty) {
+                                  _voice = cfg.voice;
+                                  _voiceCtrl.text = _voice;
+                                }
+                              }),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 4,
+                    child: TextField(
+                      controller: _voiceCtrl,
+                      enabled: !_running,
+                      decoration: InputDecoration(
+                        labelText: '音色 / 发音人',
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                        suffixIcon: IconButton(
+                          tooltip: '用播放器当前音色',
+                          icon: const Icon(Icons.content_paste_search, size: 16),
+                          onPressed: _running
+                              ? null
+                              : () => setState(() {
+                                    _voice = c.player.voice;
+                                    _voiceCtrl.text = _voice;
+                                  }),
+                        ),
+                      ),
+                      style: const TextStyle(fontSize: 12),
+                      onChanged: (v) => _voice = v,
+                    ),
                   ),
                 ],
               ),
-            ),
-            if (_running) ...[
-              const SizedBox(height: 12),
-              LinearProgressIndicator(value: _ratio == 0 ? null : _ratio, minHeight: 3),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Text('语速 ${_speed.toStringAsFixed(2)}×', style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170))),
+                  Expanded(
+                    child: Slider(
+                      value: _speed.clamp(0.75, 2.0).toDouble(),
+                      min: 0.75,
+                      max: 2.0,
+                      divisions: 25,
+                      onChanged: _running ? null : (v) => setState(() => _speed = v),
+                    ),
+                  ),
+                  Text('并发 $_threads', style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170))),
+                  SizedBox(
+                    width: 110,
+                    child: Slider(
+                      value: _threads.toDouble(),
+                      min: 1,
+                      max: 8,
+                      divisions: 7,
+                      onChanged: _running ? null : (v) => setState(() => _threads = v.round()),
+                    ),
+                  ),
+                ],
+              ),
+              Text(
+                '第 ${_from + 1} → ${_to + 1} 句，共 ${math.max(0, _to - _from + 1)} 句 / 约 $_chars 字',
+                style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170)),
+              ),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: fg.withAlpha(10),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.insert_drive_file_outlined, size: 16, color: fg.withAlpha(150)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(_fileName,
+                          maxLines: 2, style: TextStyle(fontSize: 11.5, color: fg.withAlpha(190))),
+                    ),
+                  ],
+                ),
+              ),
+              if (_running) ...[
+                const SizedBox(height: 10),
+                LinearProgressIndicator(value: _ratio == 0 ? null : _ratio, minHeight: 3),
+                const SizedBox(height: 4),
+                Text('已用时 $elapsedText', style: TextStyle(fontSize: 11, color: fg.withAlpha(150))),
+              ],
+              if (_message.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(_message, style: TextStyle(fontSize: 11.5, color: fg.withAlpha(180))),
+              ],
             ],
-            if (_message.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(_message, style: TextStyle(fontSize: 11.5, color: fg.withAlpha(180))),
-            ],
-          ],
+          ),
         ),
       ),
       actions: [
@@ -1801,11 +1917,18 @@ class _ExportDialogState extends State<ExportDialog> {
         else
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭')),
         FilledButton(
-          onPressed: _running ? null : _start,
+          onPressed: _running || _total == 0 ? null : _start,
           child: Text(_running ? '导出中…' : '选择位置并导出'),
         ),
       ],
     );
+  }
+
+  int _chapterCount(int index) {
+    final book = c.book;
+    if (book == null) return 0;
+    final r = book.chapterSentenceRange(index);
+    return math.max(0, r.$2 - r.$1 + 1);
   }
 }
 

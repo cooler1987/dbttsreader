@@ -189,6 +189,7 @@ class ExportReport {
   final int total;
   final List<int> failedIndexes;
   final bool cancelled;
+  final Duration elapsed;
 
   ExportReport({
     required this.path,
@@ -198,11 +199,14 @@ class ExportReport {
     required this.total,
     required this.failedIndexes,
     this.cancelled = false,
+    this.elapsed = Duration.zero,
   });
 }
 
 class Mp3Exporter {
-  /// 单文件合并导出：起止句由用户决定，失败句会汇总而不是静默丢内容
+  /// 逐句合成 → 临时分片 → 流式合并。
+  /// 相比"内存里攒完一次性写盘"，分片落盘的好处是：失败句可重试、可断点续传式跳过、
+  /// 合并阶段不占内存；同时每片去掉 ID3 头尾，避免拼接后播放器读到中段标签卡顿。
   static Future<ExportReport> export({
     required ParsedBook book,
     required TtsEngine engine,
@@ -212,6 +216,7 @@ class Mp3Exporter {
     required int startIndex,
     required int endIndex,
     int concurrency = 4,
+    int retries = 3,
     void Function(int done, int total, double ratio)? onProgress,
     bool Function()? isCancelled,
     void Function(String message)? onLog,
@@ -219,106 +224,156 @@ class Mp3Exporter {
     final from = startIndex.clamp(0, math.max(0, book.sentences.length - 1)).toInt();
     final to = endIndex.clamp(from, book.sentences.length - 1).toInt();
     final total = to - from + 1;
-    final sink = File(outputPath).openWrite();
-    var bytesWritten = 0;
-    var written = 0;
-    var failed = 0;
-    final failedIndexes = <int>[];
-    var formatChecked = false;
-    final sem = Semaphore(concurrency.clamp(1, 8).toInt());
     final watch = Stopwatch()..start();
+    final tmpDir = Directory(p.join(AppPaths.temp.path, 'export_${DateTime.now().microsecondsSinceEpoch}'));
+    await tmpDir.create(recursive: true);
+    final ok = List<bool>.filled(total, false);
+    final sizes = List<int>.filled(total, 0);
+    var done = 0;
+    var failed = 0;
+    var cursor = 0;
+    var nonMp3 = '';
+    final failedIndexes = <int>[];
+    final workers = math.min(concurrency.clamp(1, 16), math.max(1, total));
 
-    try {
-      var cursor = from;
-      while (cursor <= to) {
-        if (isCancelled?.call() ?? false) {
-          return ExportReport(
-            path: outputPath,
-            bytes: bytesWritten,
-            written: written,
-            failed: failed,
-            total: total,
-            failedIndexes: failedIndexes,
-            cancelled: true,
-          );
-        }
-        final batch = <int>[];
-        for (var k = 0; k < sem.max && cursor + k <= to; k++) {
-          batch.add(cursor + k);
-        }
-        cursor += batch.length;
-
-        final results = await Future.wait(batch.map((index) async {
-          await sem.acquire();
+    Future<void> runWorker() async {
+      while (true) {
+        if (isCancelled?.call() ?? false) return;
+        final slot = cursor++;
+        if (slot >= total) return;
+        final index = from + slot;
+        Uint8List? data;
+        for (var attempt = 1; attempt <= retries; attempt++) {
           try {
-            final bytes = await engine.synthesize(
+            final raw = await engine.synthesize(
               text: book.sentences[index].text,
               voice: voice,
               speed: speed,
             );
-            return MapEntry(index, bytes);
-          } catch (e) {
-            onLog?.call('第 ${index + 1} 句失败：$e');
-            return MapEntry<int, Uint8List?>(index, null);
-          } finally {
-            sem.release();
-          }
-        }));
-
-        for (final entry in results) {
-          final bytes = entry.value;
-          if (bytes == null || bytes.isEmpty) {
-            failed++;
-            failedIndexes.add(entry.key);
-            continue;
-          }
-          if (!formatChecked) {
-            formatChecked = true;
-            final head = String.fromCharCodes(bytes.take(4));
+            if (raw.isEmpty) throw Exception('引擎返回空音频');
+            final head = raw.length >= 4 ? String.fromCharCodes(raw.take(4)) : '';
             if (head == 'RIFF' || head == 'OggS' || head.startsWith('fLaC')) {
-              throw Exception('当前引擎输出的是 WAV/OGG 等非 MP3 数据，无法直接合并成单个 MP3。请先把引擎格式改为 mp3，或改用「逐句导出」。');
+              nonMp3 = head;
+              throw Exception('引擎输出的是 $head 等非 MP3 数据，无法拼成单个 MP3');
+            }
+            final stripped = stripId3Tags(raw);
+            if (stripped.length < 4) throw Exception('音频数据异常（${stripped.length} 字节）');
+            data = stripped;
+            break;
+          } catch (e) {
+            if (attempt >= retries) {
+              onLog?.call('第 ${index + 1} 句连续 $retries 次失败：$e');
+            } else {
+              onLog?.call('第 ${index + 1} 句第 $attempt 次失败，稍后重试：$e');
+              await Future<void>.delayed(Duration(milliseconds: 350 * attempt));
             }
           }
-          sink.add(bytes);
-          bytesWritten += bytes.length;
-          written++;
         }
-        onProgress?.call(written + failed, total, (written + failed) / total);
+        if (data == null) {
+          failed++;
+          failedIndexes.add(index);
+        } else {
+          final chunk = File(p.join(tmpDir.path, '${(slot + 1).toString().padLeft(6, '0')}.mp3'));
+          await chunk.writeAsBytes(data, flush: false);
+          ok[slot] = true;
+          sizes[slot] = data.length;
+        }
+        done++;
+        onProgress?.call(done, total, done / total);
       }
-    } finally {
-      try {
-        await sink.flush();
-        await sink.close();
-      } catch (_) {}
     }
 
-    watch.stop();
-    onLog?.call('导出结束：$written/$total 句，${formatFileSize(bytesWritten)}，耗时 ${watch.elapsed.inSeconds}s');
-    return ExportReport(
-      path: outputPath,
-      bytes: bytesWritten,
-      written: written,
-      failed: failed,
-      total: total,
-      failedIndexes: failedIndexes,
-    );
+    try {
+      await Future.wait(List<Future<void>>.generate(workers, (_) => runWorker()));
+
+      if (nonMp3.isNotEmpty) {
+        throw Exception('当前引擎输出的是 $nonMp3 等非 MP3 数据，无法合并成单个 MP3。请把引擎输出格式改为 mp3。');
+      }
+      final cancelled = isCancelled?.call() ?? false;
+      if (cancelled) {
+        return ExportReport(
+          path: outputPath,
+          bytes: 0,
+          written: 0,
+          failed: failed,
+          total: total,
+          failedIndexes: failedIndexes,
+          cancelled: true,
+          elapsed: watch.elapsed,
+        );
+      }
+
+      final target = File(outputPath);
+      await target.parent.create(recursive: true);
+      final sink = target.openWrite();
+      var bytesWritten = 0;
+      var written = 0;
+      try {
+        for (var slot = 0; slot < total; slot++) {
+          if (!ok[slot]) continue;
+          final chunk = File(p.join(tmpDir.path, '${(slot + 1).toString().padLeft(6, '0')}.mp3'));
+          if (!await chunk.exists()) continue;
+          await sink.addStream(chunk.openRead());
+          bytesWritten += sizes[slot];
+          written++;
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+
+      watch.stop();
+      onLog?.call('导出完成：$written/$total 句，${formatFileSize(bytesWritten)}，耗时 ${watch.elapsed.inSeconds}s');
+      return ExportReport(
+        path: outputPath,
+        bytes: bytesWritten,
+        written: written,
+        failed: failed,
+        total: total,
+        failedIndexes: failedIndexes,
+        elapsed: watch.elapsed,
+      );
+    } finally {
+      watch.stop();
+      try {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      } catch (_) {}
+    }
   }
 
-  /// 文件名带书名 + 区间 + 时间，避免多次导出互相覆盖
+  /// 去掉 ID3v2 头与 ID3v1 尾：逐句合成时几乎每片都带标签，直接拼会在文件中段插入标签块
+  static Uint8List stripId3Tags(Uint8List data) {
+    var start = 0;
+    var end = data.length;
+    if (data.length >= 10 && data[0] == 0x49 && data[1] == 0x44 && data[2] == 0x33) {
+      final size = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F);
+      start = (10 + size).clamp(0, data.length);
+    }
+    if (end - 128 > start && data[end - 128] == 0x54 && data[end - 127] == 0x41 && data[end - 126] == 0x47) {
+      end -= 128;
+    }
+    if (start == 0 && end == data.length) return data;
+    return Uint8List.sublistView(data, start, end);
+  }
+
+  /// 文件名带书名 + 章节 + 区间 + 时间，避免多次导出互相覆盖
   static String defaultFileName({
     required String bookTitle,
     required int fromIndex,
     required int toIndex,
     String? chapterLabel,
+    int? totalSentences,
     DateTime? now,
   }) {
     final stamp = fileStamp(now ?? DateTime.now());
-    final range = '第${fromIndex + 1}-${toIndex + 1}句';
     final parts = <String>[sanitizeFileName(bookTitle)];
     if (chapterLabel != null && chapterLabel.trim().isNotEmpty) {
       parts.add(sanitizeFileName(chapterLabel.trim()));
     }
-    parts.add(range);
+    parts.add('第${fromIndex + 1}-${toIndex + 1}句');
+    if (totalSentences != null && totalSentences > 0 && fromIndex == 0 && toIndex == totalSentences - 1) {
+      parts.add('全文');
+    }
     parts.add(stamp);
     return '${sanitizeFileName(parts.join('_'))}.mp3';
   }
@@ -1356,36 +1411,45 @@ class ReaderController extends ChangeNotifier {
 
   // ── 导出 / 备份 ────────────────────────────────────────
 
-  String exportFileName({required int fromIndex, required int toIndex}) {
+  String exportFileName({
+    required int fromIndex,
+    required int toIndex,
+    String? chapterLabel,
+  }) {
     final parsed = book;
     if (parsed == null) return 'tts_export.mp3';
     final chapterIdx = parsed.chapterIndexAt(parsed.charOffsetOf(fromIndex));
-    final label = chapterIdx < 0 ? null : parsed.chapters[chapterIdx].title;
+    final label = chapterLabel ?? (chapterIdx < 0 ? null : parsed.chapters[chapterIdx].title);
     return Mp3Exporter.defaultFileName(
       bookTitle: parsed.title,
       fromIndex: fromIndex,
       toIndex: toIndex,
       chapterLabel: label,
+      totalSentences: parsed.sentences.length,
     );
   }
 
+  /// 导出可独立选择引擎 / 音色 / 语速，不劫持正在朗读的播放器
   Future<ExportReport> exportMp3({
     required String outputPath,
     required int fromIndex,
     required int toIndex,
     int concurrency = 4,
+    TtsEngine? engineOverride,
+    String? voiceOverride,
+    double? speedOverride,
     void Function(int done, int total, double ratio)? onProgress,
     bool Function()? isCancelled,
     void Function(String message)? onLog,
   }) async {
     final parsed = book;
-    final tts = engine;
-    if (parsed == null || tts == null) throw Exception('还没有打开的书');
+    final tts = engineOverride ?? engine;
+    if (parsed == null || tts == null) throw Exception('还没有打开的书，或没有可用引擎');
     return Mp3Exporter.export(
       book: parsed,
       engine: tts,
-      voice: player.voice,
-      speed: player.speed,
+      voice: (voiceOverride ?? player.voice).trim(),
+      speed: speedOverride ?? player.speed,
       outputPath: outputPath,
       startIndex: fromIndex,
       endIndex: toIndex,

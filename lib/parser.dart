@@ -168,6 +168,24 @@ class ParsedBook {
     return _paraOffset(chapters[index.clamp(0, chapters.length - 1).toInt()].end);
   }
 
+  /// 章节 → 可朗读/可导出的句子区间（闭区间）
+  (int, int) chapterSentenceRange(int index) {
+    if (sentences.isEmpty) return (0, 0);
+    final i = index.clamp(0, math.max(0, chapters.length - 1)).toInt();
+    if (chapters.isEmpty) return (0, sentences.length - 1);
+    final from = sentenceIndexAt(chapterCharStart(i));
+    final endChar = chapterCharEnd(i);
+    var to = endChar <= 0 ? sentences.length - 1 : sentenceIndexAt(math.max(0, endChar - 1));
+    if (chapters.length > 1 && i == chapters.length - 1) to = sentences.length - 1;
+    if (to < from) to = from;
+    return (from, to.clamp(0, sentences.length - 1).toInt());
+  }
+
+  int chapterOfSentence(int index) {
+    if (sentences.isEmpty) return -1;
+    return chapterIndexAt(sentences[index.clamp(0, sentences.length - 1).toInt()].start);
+  }
+
   int _paraOffset(int paraIndex) {
     if (paragraphStarts.isEmpty) return 0;
     if (paraIndex >= paragraphStarts.length) return fullText.length;
@@ -265,16 +283,22 @@ class ParsedBook {
       }
       starts.add(lo);
       titles.add(h.title);
-      levels.add(h.level.clamp(1, 3).toInt());
+      levels.add(h.level.clamp(1, 6).toInt());
     }
     if (starts.isEmpty) return const <ChapterRef>[];
+    // 层级归一化：只有「章」的纯章回体不能因为最小层级是 2 就整体挂在空节点下，
+    // 统一把最外层压到 1，保证大纲永远有根。
+    var minLevel = 99;
+    for (final l in levels) {
+      if (l < minLevel) minLevel = l;
+    }
     final out = <ChapterRef>[];
     for (var i = 0; i < starts.length; i++) {
       out.add(ChapterRef(
         title: titles[i],
         start: starts[i],
         end: i + 1 < starts.length ? starts[i + 1] : paras.length,
-        level: levels[i],
+        level: (levels[i] - minLevel + 1).clamp(1, 6).toInt(),
       ));
     }
     return out;
@@ -467,14 +491,17 @@ class HeadingHit {
   const HeadingHit(this.title, this.level);
 }
 
-final RegExp _reVolume = RegExp(r'^(正文\s*)?第\s*[一二三四五六七八九十百千零〇0-9]+\s*[卷部篇](\s|$|[：:、.．]).*$');
-final RegExp _reChapter = RegExp(r'^(正文\s*)?第\s*[一二三四五六七八九十百千零〇0-9]+\s*[章回](\s|$|[：:、.．]).*$');
-final RegExp _reSection = RegExp(r'^(正文\s*)?第\s*[一二三四五六七八九十百千零〇0-9]+\s*[节幕集](\s|$|[：:、.．]).*$');
-final RegExp _reChapterWord = RegExp(r'^(chapter|part)\s+[0-9ivxlcdm]+.*$', caseSensitive: false);
+const String _num = r'[一二三四五六七八九十百千零〇两0-9]';
+// 标题允许三种写法：留空、空格/冒号分隔、或标题紧贴编号（"第一章起点"）
+const String _tail = r'(?:$|[\s\u3000：:、.．][^\r\n]{0,35}|[^\r\n，。！？；,：:里中内的是]{1,10})';
+final RegExp _reVolume = RegExp('^(正文[\\s\\u3000]*)?第[\\s\\u3000]*$_num+[\\s\\u3000]*[卷部篇集册分]$_tail');
+final RegExp _reChapter = RegExp('^(正文[\\s\\u3000]*)?第[\\s\\u3000]*$_num+[\\s\\u3000]*[章回]$_tail');
+final RegExp _reSection = RegExp('^(正文[\\s\\u3000]*)?第[\\s\\u3000]*$_num+[\\s\\u3000]*[节幕]$_tail');
+final RegExp _reChapterWord = RegExp(r'^(chapter|part)\s+[0-9ivxlcdm]+\s*[：:.\-—]?\s*[^\r\n]{0,35}$', caseSensitive: false);
 final RegExp _reSpecial = RegExp(
-  r'^(序章|序言|楔子|引子|前言|序|后记|尾声|终章|大结局|番外[一二三四五六七八九十0-9]*|附录[一二三四五六七八九十0-9]*|作者的话|内容简介|简介)$',
+  r'^(序章|序言|楔子|引子|前言|后记|尾声|终章|大结局|番外(?:[一二三四五六七八九十0-9]+|[\s\u3000]+[^\r\n]{0,20})?|附录(?:[一二三四五六七八九十0-9]+|[\s\u3000]+[^\r\n]{0,20})?|作者的话|内容简介|简介)$',
 );
-final RegExp _reMdHeading = RegExp(r'^(#{1,6})\s+(.*)$');
+final RegExp _reMdHeading = RegExp(r'^(#{1,6})[\s\u3000]*(.+)$');
 
 HeadingHit? detectHeading(String rawLine, {bool markdown = false}) {
   final line = rawLine.trim();
@@ -485,13 +512,14 @@ HeadingHit? detectHeading(String rawLine, {bool markdown = false}) {
     if (m != null) {
       final title = _stripInlineMarkdown(m.group(2) ?? '').trim();
       if (title.isEmpty) return null;
-      return HeadingHit(title, m.group(1)!.length.clamp(1, 3).toInt());
+      // MD 的 # ~ ###### 六档全部保留，大纲按 6 级缩进
+      return HeadingHit(title, m.group(1)!.length.clamp(1, 6).toInt());
     }
   }
   final plain = _stripInlineMarkdown(line).trim();
   if (plain.isEmpty) return null;
-  // 以句号收尾的短行更像正文，不当标题
-  if (_endsWithTerminator(plain) && !_reSpecial.hasMatch(plain)) return null;
+  // 句子中间带句末标点的，一律按正文处理，避免把正文首行误判成章节
+  if (RegExp(r'[。！？!?]').hasMatch(plain) && !_reSpecial.hasMatch(plain)) return null;
 
   if (_reVolume.hasMatch(plain)) return HeadingHit(plain, 1);
   if (_reChapter.hasMatch(plain)) return HeadingHit(plain, 2);
@@ -691,6 +719,13 @@ class _XhtmlExtractor {
   }
 
   void walk(xml.XmlNode node) {
+    // XmlDocument 不是 XmlElement，直接 return 会让整本 EPUB 变成空书
+    if (node is xml.XmlDocument) {
+      for (final child in node.children) {
+        walk(child);
+      }
+      return;
+    }
     if (node is xml.XmlText) {
       final raw = node.value;
       if (raw.isEmpty) return;
@@ -1033,6 +1068,14 @@ String _stripTags(String xhtml) {
   return s;
 }
 
+/// OOXML 的属性都带 w: 前缀，xml 包的 getAttribute('val') 取不到，必须按 localName 找
+String _localAttr(xml.XmlElement e, String local) {
+  for (final a in e.attributes) {
+    if (a.name.local == local) return a.value;
+  }
+  return '';
+}
+
 ArchiveFile? _archiveFile(Archive archive, String name) {
   for (final f in archive.files) {
     if (f.name == name) return f;
@@ -1047,12 +1090,13 @@ class _DocxParser {
     final archive = ZipDecoder().decodeBytes(bytes, verify: false);
     final file = _archiveFile(archive, 'word/document.xml');
     if (file == null) throw Exception('DOCX 缺少 word/document.xml');
-    final doc = xml.XmlDocument.parse(utf8.decode(file.content));
+    final doc = xml.XmlDocument.parse(decodeBytes(file.content));
     final buf = StringBuffer();
     final paraStarts = <int>[];
     final hints = <ChapterHint>[];
 
-    for (final para in doc.findAllElements('p')) {
+    // w:p 的限定名是 "w:p"，findAllElements('p') 永远匹配不到，必须按 localName 过滤
+    for (final para in doc.descendants.whereType<xml.XmlElement>().where((e) => e.name.local == 'p')) {
       final sb = StringBuffer();
       var styleLevel = 0;
       for (final child in para.descendants.whereType<xml.XmlElement>()) {
@@ -1064,12 +1108,12 @@ class _DocxParser {
             sb.write('\n');
             break;
           case 'pStyle':
-            final v = child.getAttribute('val') ?? '';
+            final v = _localAttr(child, 'val');
             final m = RegExp(r'(?:Heading|标题)\s*(\d)', caseSensitive: false).firstMatch(v);
             if (m != null) styleLevel = int.tryParse(m.group(1) ?? '') ?? 0;
             break;
           case 'outlineLvl':
-            final v = asInt(child.getAttribute('val'), 9);
+            final v = asInt(_localAttr(child, 'val'), 9);
             if (v < 9) styleLevel = v + 1;
             break;
         }
