@@ -1285,6 +1285,20 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(width: 6),
                 _miniDrop(label: player.sleepLabel, icon: Icons.bedtime_outlined, onTap: _showSleepMenu),
                 const SizedBox(width: 6),
+                Tooltip(
+                  message: '内存缓冲：已备 ${player.bufferedAhead}/${player.prefetchTarget} 句'
+                      '（${(player.bufferedBytes / 1024).toStringAsFixed(0)} KB）\n磁盘缓冲文件：0（不落盘）',
+                  child: _miniDrop(
+                    label: '缓存 ${player.bufferedAhead}/${player.prefetchTarget}',
+                    icon: Icons.memory,
+                    onTap: () => _toast(
+                      '内存缓冲 ${player.bufferedAhead}/${player.prefetchTarget} 句，共 '
+                      '${(player.bufferedBytes / 1024).toStringAsFixed(0)} KB；'
+                      '已缓存 ${player.bufferedCount} 句。音频只放内存，不写缓冲文件。',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
                 IconButton(
                   visualDensity: VisualDensity.compact,
                   tooltip: '跟读居中',

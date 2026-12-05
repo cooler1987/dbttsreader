@@ -18,52 +18,121 @@ import 'parser.dart';
 
 class AudioSink {
   final AudioPlayer _player = AudioPlayer();
-  bool _memoryOk = true;
   bool _initialized = false;
-  int _slot = 0;
+  bool _loggedMemory = false;
+
+  /// 播放代际：每次起播/停止自增，旧事件的迟到回调一律丢弃
+  int _gen = 0;
   PlayerState _state = PlayerState.stopped;
-  StreamSubscription<PlayerState>? _sub;
+  bool _started = false;
+  Completer<void>? _done;
+  File? _pipeFile;
+
+  StreamSubscription<PlayerState>? _stateSub;
+  StreamSubscription<void>? _completeSub;
 
   Future<void> _ensureInit() async {
     if (_initialized) return;
     _initialized = true;
-    await _player.setReleaseMode(ReleaseMode.stop);
-    _sub = _player.onPlayerStateChanged.listen((s) => _state = s);
+    try {
+      await _player.setReleaseMode(ReleaseMode.stop);
+    } catch (_) {}
+    _stateSub = _player.onPlayerStateChanged.listen((s) {
+      _state = s;
+      if (s == PlayerState.playing) _started = true;
+      if (s == PlayerState.completed) _complete();
+    });
+    _completeSub = _player.onPlayerComplete.listen((_) => _complete());
+    _cleanLegacyBuffers();
   }
 
-  PlayerState get state => _state;
-
-  /// 优先内存播放（MemoryAudioSource 语义），失败后永久降级到双缓冲临时文件
-  Future<void> playBytes(Uint8List bytes) async {
-    await _ensureInit();
-    if (Platform.isWindows) _memoryOk = false;
-    if (_memoryOk) {
-      try {
-        await _player.play(BytesSource(bytes));
-        if (await _waitStarted(const Duration(milliseconds: 1500))) return;
-        // 播放器接受了字节流却没有真正起播（部分 Windows 解码后端会静默失败）：降级到文件
-        _memoryOk = false;
-        AppLogger.info('内存播放未起播，降级为临时文件双缓冲', '');
-      } catch (e) {
-        _memoryOk = false;
-        AppLogger.info('内存播放不可用，降级为临时文件双缓冲', '$e');
+  /// 旧版本曾把每句音频写成 single_play_buffer_*.mp3 落在硬盘上；启动时一次性清掉
+  void _cleanLegacyBuffers() {
+    try {
+      final dir = AppPaths.temp;
+      if (!dir.existsSync()) return;
+      for (final f in dir.listSync().whereType<File>()) {
+        final name = p.basename(f.path);
+        if (name.startsWith('single_play_buffer_') || name.startsWith('tts_reader_buf_')) {
+          try {
+            f.deleteSync();
+            AppLogger.info('已清理旧磁盘缓冲文件：$name', '');
+          } catch (_) {}
+        }
       }
-    }
-    final slot = _slot;
-    _slot = _slot == 0 ? 1 : 0;
-    final file = File(p.join(AppPaths.temp.path, 'single_play_buffer_$slot.mp3'));
-    await file.writeAsBytes(bytes, flush: true);
-    await _player.play(DeviceFileSource(file.path));
+    } catch (_) {}
   }
 
-  Future<bool> _waitStarted(Duration timeout) async {
+  void _complete() {
+    // 起播前收到的 completed 是上一次播放的迟到事件，必须忽略，否则会提前推进导致跳读
+    if (!_started) return;
+    final c = _done;
+    if (c != null && !c.isCompleted) c.complete();
+  }
+
+  Future<bool> _waitStarted(int gen, Duration timeout) async {
     final deadline = DateTime.now().add(timeout);
-    while (DateTime.now().isBefore(deadline)) {
-      final s = _state;
-      if (s == PlayerState.playing || s == PlayerState.completed) return true;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+    while (gen == _gen) {
+      if (_state == PlayerState.playing || _state == PlayerState.completed) {
+        _started = true;
+        return true;
+      }
+      if (DateTime.now().isAfter(deadline)) return false;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
     }
     return false;
+  }
+
+  /// 内存直出：音频字节直接交给系统解码器（Windows 走 MF 内存流），不落盘。
+  /// 仅当内存解码确实起不来时，才降级到【单个】播放管道文件，播完即删。
+  Future<void> playBytes(Uint8List bytes) async {
+    await _ensureInit();
+    final gen = ++_gen;
+    _started = false;
+    _state = PlayerState.stopped;
+    _done = Completer<void>();
+
+    try {
+      await _player.play(BytesSource(bytes));
+      // Windows 的字节源是异步装载的：resume 可能早于 MediaSource 就绪而空转。
+      // 这里在三个时间点补 resume，避免为了等它而人为制造句间长静音。
+      for (final step in const [400, 900, 1500]) {
+        if (await _waitStarted(gen, Duration(milliseconds: step))) {
+          if (!_loggedMemory) {
+            _loggedMemory = true;
+            AppLogger.info('音频输出：内存直出（不落盘）', '');
+          }
+          return;
+        }
+        if (gen != _gen) return;
+        try {
+          await _player.resume();
+        } catch (_) {}
+      }
+      AppLogger.debug('内存解码未起播，降级单文件播放管道', '');
+    } catch (e) {
+      AppLogger.debug('内存解码不可用，降级单文件播放管道', '$e');
+    }
+    if (gen != _gen) return;
+    await _deletePipe();
+
+    final f = File(p.join(AppPaths.temp.path, 'play_pipe.mp3'));
+    await f.writeAsBytes(bytes, flush: true);
+    _pipeFile = f;
+    _started = false;
+    await _player.play(DeviceFileSource(f.path));
+    if (!await _waitStarted(gen, const Duration(seconds: 4))) {
+      throw Exception('音频起播失败：解码后端无响应');
+    }
+  }
+
+  Future<void> _deletePipe() async {
+    final f = _pipeFile;
+    _pipeFile = null;
+    if (f == null) return;
+    try {
+      if (f.existsSync()) await f.delete();
+    } catch (_) {}
   }
 
   Future<void> pause() async {
@@ -83,43 +152,65 @@ class AudioSink {
   }
 
   Future<void> stop() async {
+    _gen++;
+    _state = PlayerState.stopped;
+    _started = false;
     try {
       await _player.stop();
-      _state = PlayerState.stopped;
     } catch (e) {
       AppLogger.debug('停止失败', '$e');
     }
+    unawaited(_deletePipe());
   }
 
-  /// 等待播放结束：以 completed 事件为准，轮询仅 35ms，避免人为拉长句间空档
-  Future<void> waitFinished(Duration timeout, bool Function() aborted) async {
-    var deadline = DateTime.now().add(timeout);
-    var started = false;
-    var silenceSince = DateTime.now();
+  /// 等待当前句真正播完。以解码器完成事件为准，绝不用字节长度估算超时来推进。
+  Future<void> waitFinished(bool Function() aborted, {bool Function()? isPaused}) async {
+    final gen = _gen;
+    final done = _done;
+    final deadline = DateTime.now().add(const Duration(minutes: 10));
+    var stoppedSince = DateTime.now();
+
     while (true) {
-      if (aborted()) return;
-      final s = _state;
-      if (s == PlayerState.playing) {
-        started = true;
-        silenceSince = DateTime.now();
-      } else if (s == PlayerState.completed) {
+      if (aborted() || gen != _gen) {
+        await _deletePipe();
         return;
-      } else if (s == PlayerState.stopped) {
-        // 起播前/结束后都会是 stopped；起播后连续 120ms 未恢复才视为播完
-        if (started && DateTime.now().difference(silenceSince).inMilliseconds > 120) return;
-      } else if (s == PlayerState.paused) {
-        deadline = deadline.add(const Duration(milliseconds: 60));
       }
-      if (DateTime.now().isAfter(deadline)) return;
-      await Future<void>.delayed(const Duration(milliseconds: 35));
+      if (done != null && done.isCompleted) {
+        await _deletePipe();
+        return;
+      }
+      if (_started && _state == PlayerState.completed) {
+        await _deletePipe();
+        return;
+      }
+      // 极少数后端只发 stopped：仅在“未暂停”时把稳定停止视为播完
+      if (_started && _state == PlayerState.stopped) {
+        if (isPaused != null && isPaused()) {
+          stoppedSince = DateTime.now();
+        } else if (DateTime.now().difference(stoppedSince).inMilliseconds > 400) {
+          await _deletePipe();
+          return;
+        }
+      } else {
+        stoppedSince = DateTime.now();
+      }
+      if (DateTime.now().isAfter(deadline)) {
+        AppLogger.error('等待音频结束超时，强制结束本句', '');
+        await _deletePipe();
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 30));
     }
   }
 
   Future<void> dispose() async {
+    _gen++;
     try {
-      await _sub?.cancel();
+      await _stateSub?.cancel();
+      await _completeSub?.cancel();
       await _player.dispose();
     } catch (_) {}
+    await _deletePipe();
   }
 }
 
@@ -176,9 +267,20 @@ class ReaderPlayer extends ChangeNotifier {
       ? book!.chapters[chapterIndex.clamp(0, book!.chapters.length - 1).toInt()].title
       : '';
 
+  Timer? _notifyTimer;
+
   void _notify() {
     if (_disposed) return;
     notifyListeners();
+  }
+
+  /// 预读是后台行为，节流通知，避免每合成一句就整页重绘
+  void _notifySoon() {
+    if (_disposed || _notifyTimer != null) return;
+    _notifyTimer = Timer(const Duration(milliseconds: 450), () {
+      _notifyTimer = null;
+      _notify();
+    });
   }
 
   void attachBook(ParsedBook value, int startIndex, {TtsEngine? newEngine, String? newVoice}) {
@@ -198,6 +300,7 @@ class ReaderPlayer extends ChangeNotifier {
     _dropCache();
     _notify();
     onProgress?.call(charOffset);
+    if (engine != null && hasBook) prefetchAround();
   }
 
   void setEngine(TtsEngine? value, {String? voice}) {
@@ -316,6 +419,7 @@ class ReaderPlayer extends ChangeNotifier {
     index = target;
     _notify();
     onProgress?.call(charOffset);
+    prefetchAround();
     if (autoplay) play(from: target);
   }
 
@@ -392,10 +496,11 @@ class ReaderPlayer extends ChangeNotifier {
       }
       if (!_active || sid != _session) return;
 
-      final estimate = Duration(
-        milliseconds: ((data.length * 8 / 64000) * 1000 * 1.6 + 5000).clamp(3000, 600000).round(),
+      // 不按字节估算时长（估短了会在音频没播完时推进，正是“跳读”的根因）
+      await _sink.waitFinished(
+        () => !_active || sid != _session,
+        isPaused: () => paused,
       );
-      await _sink.waitFinished(estimate, () => !_active || sid != _session);
       if (!_active || sid != _session) return;
 
       // 暂停状态下停在原句，不推进
@@ -440,6 +545,25 @@ class ReaderPlayer extends ChangeNotifier {
     _cacheBytes += data.length;
   }
 
+  int get prefetchTarget => config.prefetchDepth.clamp(3, 10).toInt();
+
+  /// 当前句之后、已经在内存里备好的句数（不含正在合成）
+  int get bufferedAhead {
+    if (!hasBook) return 0;
+    var n = 0;
+    for (var i = index + 1; i <= index + prefetchTarget && i < sentences.length; i++) {
+      if (_cache.containsKey(_key(sentences[i].text))) n++;
+    }
+    return n;
+  }
+
+  int get inFlightAhead => _inFlightPrefetch.length;
+  int get bufferedBytes => _cacheBytes;
+  int get bufferedCount => _cache.length;
+
+  /// 打开书或跳转后立即预热当前句后面的窗口（也供后台持续补充调用）
+  void prefetchAround() => _prefetchNear();
+
   void _prefetchNear() {
     final depth = config.prefetchDepth.clamp(3, 10).toInt();
     for (var i = index + 1; i <= index + depth && i < sentences.length; i++) {
@@ -456,7 +580,10 @@ class ReaderPlayer extends ChangeNotifier {
     final epoch = _epoch;
     try {
       final data = await engine!.synthesize(text: sentence.text, voice: voice, speed: speed);
-      if (epoch == _epoch && data.isNotEmpty) _put(key, data);
+      if (epoch == _epoch && data.isNotEmpty) {
+        _put(key, data);
+        _notifySoon();
+      }
     } catch (e) {
       AppLogger.debug('预读失败（已忽略）', '$e');
     } finally {
@@ -540,6 +667,7 @@ class ReaderPlayer extends ChangeNotifier {
   Future<void> disposePlayer() async {
     _disposed = true;
     _sleepTicker?.cancel();
+    _notifyTimer?.cancel();
     await _sink.dispose();
     await _previewSink.dispose();
     super.dispose();
