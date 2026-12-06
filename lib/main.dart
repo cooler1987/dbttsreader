@@ -15,22 +15,32 @@ import 'ui.dart';
 /// 这个字段只写不读，作用是端着锁句柄防止它被 GC 提前释放。
 // ignore: unused_element
 RandomAccessFile? _instanceLock;
+
 Future<bool> _acquireSingleInstance() async {
+  RandomAccessFile? raf;
   try {
     final f = File(p.join(AppPaths.configDir.path, '.lock'));
     if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
-    final raf = await f.open(mode: FileMode.write);
+    raf = await f.open(mode: FileMode.write);
     await raf.lock(FileLock.exclusive);
     _instanceLock = raf;
     return true;
   } catch (_) {
+    // 抢锁失败也要把句柄关掉，否则本次进程一直占着文件
+    try {
+      await raf?.close();
+    } catch (_) {}
     return false;
   }
 }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await AppPaths.init();
+  try {
+    await AppPaths.init();
+  } catch (_) {
+    // 目录初始化失败也不能直接崩在启动前，后面按用户目录回退再试
+  }
   await AppLogger.init();
   AppLogger.info(
     '启动 TtsReader · 数据目录 ${AppPaths.root.path} · ${AppPaths.portable ? '绿色版' : '用户目录回退'}',
@@ -45,10 +55,19 @@ Future<void> main() async {
   };
   if (!await _acquireSingleInstance()) {
     AppLogger.info('检测到已有实例在运行，本次启动退出');
+    await AppLogger.shutdown();
     runApp(const _AlreadyRunningApp());
     return;
   }
-  final config = await ConfigStore.instance.load();
+  // 拿到锁才能确定没有别的实例在用临时文件：清干净上次崩溃遗留
+  AppPaths.sweepTempAggressive();
+  AppConfig config;
+  try {
+    config = await ConfigStore.instance.load();
+  } catch (e, st) {
+    AppLogger.error('配置初始化失败，使用默认配置', e, st);
+    config = AppConfig();
+  }
   // 开关 / 级别 / 「关闭后仍保留错误」都来自配置，启动即生效
   AppLogger.configure(
     on: config.logEnabled,
