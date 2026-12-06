@@ -23,6 +23,9 @@ class _ExportDialogState extends State<ExportDialog> {
   int _threads = 4;
   int _bitrate = 64;
   int _elapsed = 0;
+
+  /// 某句最终失败时：false=跳过继续（缺句会在报告里列出），true=立即中止整次导出
+  bool _stopOnFailure = false;
   Timer? _ticker;
   final TextEditingController _fromCtrl = TextEditingController();
   final TextEditingController _toCtrl = TextEditingController();
@@ -52,6 +55,8 @@ class _ExportDialogState extends State<ExportDialog> {
 
   @override
   void dispose() {
+    // 万一被上层强制关闭，也要让后台任务停下来，不再偷跑额度
+    if (_running) _cancel = true;
     _ticker?.cancel();
     _fromCtrl.dispose();
     _toCtrl.dispose();
@@ -150,6 +155,7 @@ class _ExportDialogState extends State<ExportDialog> {
         fromIndex: _from,
         toIndex: _to,
         concurrency: _threads,
+        stopOnFailure: _stopOnFailure,
         engineOverride: EngineFactory.create(exportCfg),
         voiceOverride: _voice.trim().isEmpty ? cfg.voice : _voice.trim(),
         speedOverride: _speed,
@@ -199,6 +205,8 @@ class _ExportDialogState extends State<ExportDialog> {
       title: '导出 MP3',
       subtitle: '按章节或自定义区间逐句合成，最后合并成一个 MP3',
       width: 640,
+      // 导出进行中禁用关闭按钮：不让任务被丢到后台继续烧额度
+      canClose: !_running,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
         child: SingleChildScrollView(
@@ -292,7 +300,12 @@ class _ExportDialogState extends State<ExportDialog> {
                       items: [
                         for (final e in engines)
                           DropdownMenuItem<String>(
-                              value: e.id, child: Text(e.name, style: const TextStyle(fontSize: 12))),
+                            value: e.id,
+                            child: Text(
+                              e.enabled ? e.name : '${e.name}（已停用）',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
                       ],
                       onChanged: _running
                           ? null
@@ -388,9 +401,22 @@ class _ExportDialogState extends State<ExportDialog> {
                 '第 ${_from + 1} → ${_to + 1} 句，共 ${math.max(0, _to - _from + 1)} 句 / 约 $_chars 字',
                 style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170)),
               ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Text('某句失败时', style: TextStyle(fontSize: 11.5, color: fg.withAlpha(170))),
+                  const SizedBox(width: 8),
+                  IosSegmented<bool>(
+                    items: const <bool, String>{false: '跳过继续', true: '立即停止'},
+                    value: _stopOnFailure,
+                    onChanged: _running ? (_) {} : (v) => setState(() => _stopOnFailure = v),
+                  ),
+                ],
+              ),
               const SizedBox(height: 4),
               Text(
-                '导出与朗读共用并发闸门；遇到欠费 / 格式不对会立即停止，不再空跑整章。',
+                '导出与朗读共用并发闸门；欠费 / 格式不对属于确定性失败。'
+                '选「跳过继续」时，缺哪几句会在完成后列出句号，音频里这几句是缺失的。',
                 style: TextStyle(fontSize: 10.5, color: fg.withAlpha(120)),
               ),
               const SizedBox(height: 10),
