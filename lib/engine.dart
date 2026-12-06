@@ -119,10 +119,6 @@ abstract class TtsEngine {
   /// 合成结果的容器格式，导出时用来判断能否直接拼接
   String get audioFormat => 'mp3';
 
-  /// 播放缓存指纹：默认按类型（无配置引擎够用，切码率会整体清缓存）；
-  /// 带配置的引擎必须覆盖成配置指纹，否则两个同类型引擎会命中彼此的音频。
-  String get signature => runtimeType.toString();
-
   Future<Uint8List> synthesize({
     required String text,
     required String voice,
@@ -362,8 +358,6 @@ class FishEngine implements TtsEngine {
   String get defaultVoice => defaultFishVoiceId;
   @override
   String get audioFormat => config.fishFormat.trim().toLowerCase() == 'wav' ? 'wav' : 'mp3';
-  @override
-  String get signature => EngineFactory.signatureOf(config);
   @override
   Future<Uint8List> synthesize({
     required String text,
@@ -629,8 +623,6 @@ class TemplateRenderer {
 class CustomEngine implements TtsEngine {
   @override
   String get audioFormat => 'mp3';
-  @override
-  String get signature => EngineFactory.signatureOf(config);
   final EngineConfig config;
   CustomEngine(this.config);
   @override
@@ -979,7 +971,7 @@ class CurlParser {
   }
 }
 
-// ────────────────────────────── 工厂 / 连通性 ──────────────────────────────
+// ────────────────────────────── 工厂 / 缓存指纹 / 连通性 ──────────────────────────────
 class EngineFactory {
   static TtsEngine create(EngineConfig config) {
     switch (config.kind) {
@@ -1004,6 +996,22 @@ class EngineFactory {
       custom.body, custom.responseMode.name, custom.fieldPath,
     ].join('§');
     return md5Hex(raw);
+  }
+}
+
+/// 播放缓存指纹入口。
+///
+/// 为什么用 extension 而不是在 TtsEngine 里加接口成员：
+/// Dart 的 `implements` 不继承抽象类的默认实现，加接口成员会逼着
+/// MicrosoftEngine 也必须写一遍。这里按实际类型分派，
+/// 三个引擎类本身一行都不用动，微软引擎保持原始实现。
+extension TtsEngineSignature on TtsEngine {
+  String get signature {
+    final self = this;
+    if (self is FishEngine) return EngineFactory.signatureOf(self.config);
+    if (self is CustomEngine) return EngineFactory.signatureOf(self.config);
+    // 微软这类无配置引擎：类型名就够（切码率时播放器会整体清缓存，不会串音频）
+    return self.runtimeType.toString();
   }
 }
 
