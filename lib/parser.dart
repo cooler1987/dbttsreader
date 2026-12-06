@@ -1372,6 +1372,10 @@ class BookParser {
     final file = File(path);
     if (!file.existsSync()) throw Exception('文件不存在：$path');
     final size = file.lengthSync();
+    // 整本读进内存解析：超过 200MB 直接拒绝，避免绿色版在小内存机器上被一个大文件拖死
+    if (size > 200 * 1024 * 1024) {
+      throw Exception('文件 ${formatFileSize(size)} 超过 200MB，请先拆分或转成 EPUB');
+    }
     final fingerprint = BookFingerprint.ofFile(path, size);
     final watch = Stopwatch()..start();
     if (BookCache.isFresh(id, rule.signature, fingerprint)) {

@@ -415,7 +415,7 @@ class FishEngine implements TtsEngine {
       }
       if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
         watch.stop();
-        AppLogger.info('Fish 合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(res.bodyBytes.length)}（model=$model）');
+        AppLogger.debug('Fish 合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(res.bodyBytes.length)}（model=$model）');
         return res.bodyBytes;
       }
       final msg = _safeBody(res);
@@ -734,7 +734,7 @@ class CustomEngine implements TtsEngine {
     }
     if (audio.isEmpty) throw TtsFailure('响应音频为空');
     watch.stop();
-    AppLogger.info('自定义引擎合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(audio.length)}');
+    AppLogger.debug('自定义引擎合成完成 ${watch.elapsedMilliseconds}ms ${formatFileSize(audio.length)}');
     return audio;
   }
 

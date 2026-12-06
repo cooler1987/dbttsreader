@@ -95,24 +95,48 @@ class AppPaths {
   }
 }
 
-// ────────────────────────────── 三级日志 ──────────────────────────────
-enum LogLevel { error, info, all }
+// ────────────────────────────── 日志（5 级 + 开关 + 单点过滤） ──────────────────────────────
+enum LogLevel { trace, debug, info, warn, error }
+
+const List<String> _logLevelLabels = <String>['跟踪', '调试', '信息', '警告', '错误'];
+
+String logLevelLabel(LogLevel v) => _logLevelLabels[v.index];
+
+LogLevel logLevelFromName(String name) {
+  switch (name.trim().toLowerCase()) {
+    case 'trace':
+      return LogLevel.trace;
+    case 'debug':
+      return LogLevel.debug;
+    case 'warn':
+      return LogLevel.warn;
+    case 'error':
+      return LogLevel.error;
+    default:
+      return LogLevel.info;
+  }
+}
 
 class LogLine {
   final DateTime time;
-  final String level;
+  final LogLevel level;
   final String message;
   LogLine(this.time, this.level, this.message);
   String get text {
-    final t = '${_two(time.month)}-${_two(time.day)} ${_two(time.hour)}:${_two(time.minute)}:${_two(time.second)}.${time.millisecond.toString().padLeft(3, '0')}';
-    return '[$t][$level] $message';
+    final t =
+        '${_two(time.month)}-${_two(time.day)} ${_two(time.hour)}:${_two(time.minute)}:${_two(time.second)}.${time.millisecond.toString().padLeft(3, '0')}';
+    return '[$t][${_short(level)}] $message';
   }
 
   static String _two(int v) => v < 10 ? '0$v' : '$v';
+  static String _short(LogLevel v) => const <String>['T', 'D', 'I', 'W', 'E'][v.index];
 }
 
 class AppLogger {
-  static LogLevel level = LogLevel.all;
+  /// 总开关：关闭后不再采集、不再落盘；"保留错误"可让崩溃仍能被排查
+  static bool enabled = true;
+  static bool keepErrorsWhenOff = true;
+  static LogLevel minLevel = LogLevel.info;
 
   /// 界面用 ValueListenableBuilder 刷新；内部做了节流，避免每写一行就重建 UI
   static final ValueNotifier<int> revision = ValueNotifier<int>(0);
@@ -120,27 +144,54 @@ class AppLogger {
   static final List<String> _pending = <String>[];
   static IOSink? _sink;
   static File? _file;
+  static String _dayKey = '';
   static bool _ready = false;
-  static const int _maxRing = 1200;
+  static const int _maxRing = 2000;
   static const int _rotateBytes = 4 * 1024 * 1024;
   static const int _flushEveryLines = 12;
-  static int _linesSinceRotate = 0;
+  static int _bytesSinceRotate = 0;
   static int _linesSinceFlush = 0;
   static Timer? _flushTimer;
   static bool _revPending = false;
   static bool _rotating = false;
 
+  /// 日志里的密钥 / Token 统一脱敏，日志才敢直接发给别人排查
+  static final RegExp _reBearer = RegExp(r'Bearer\s+[A-Za-z0-9\-._~+/=]{8,}', caseSensitive: false);
+  static final RegExp _reSecretField = RegExp(
+    r'("?(?:authorization|api[_-]?key|apikey|x-api-key|token|secret|password)"?\s*[:=]\s*"?)([^"\s,;}]{4,})',
+    caseSensitive: false,
+  );
+  static final RegExp _reUrlSecret = RegExp(r'((?:key|token|api_key)=)[^&\s]+', caseSensitive: false);
+
+  static void configure({required bool on, required LogLevel level, required bool keepErrors}) {
+    enabled = on;
+    minLevel = level;
+    keepErrorsWhenOff = keepErrors;
+  }
+
+  /// 采集端唯一一次过滤：级别 / 开关不通过的日志不进环形队列、不落盘，
+  /// 这样界面、内存、文件三处天然一致（旧版先入队后过滤，界面永远显示全部级别）
+  static bool _accept(LogLevel lv) {
+    if (!enabled) return keepErrorsWhenOff && lv == LogLevel.error;
+    return lv.index >= minLevel.index;
+  }
+
+  static String _redact(String text) {
+    var s = text.replaceAllMapped(_reBearer, (m) => 'Bearer ***');
+    s = s.replaceAllMapped(_reSecretField, (m) => '${m.group(1)}***');
+    s = s.replaceAllMapped(_reUrlSecret, (m) => '${m.group(1)}***');
+    return s;
+  }
+
   static Future<void> init() async {
     try {
-      final f = File(p.join(AppPaths.logs.path, 'app_${_day(DateTime.now())}.log'));
-      _file = f;
-      _sink = f.openWrite(mode: FileMode.append);
-      _ready = true;
+      _openToday();
+      _ready = _sink != null;
       if (_pending.isNotEmpty) {
-        _sink!.write('${_pending.join('\n')}\n');
+        _sink!.write(_pending.join());
         _pending.clear();
       }
-      unawaited(_sink!.flush());
+      unawaited(_sink?.flush());
       _startFlushTimer();
     } catch (_) {
       _ready = false;
@@ -155,17 +206,41 @@ class AppLogger {
   static String _day(DateTime d) =>
       '${d.year}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}';
 
-  /// 写入是缓冲的：行数攒够或定时器到点才 flush 一次，避免每行一次系统调用
+  static void _openToday() {
+    final key = _day(DateTime.now());
+    _file = File(p.join(AppPaths.logs.path, 'app_$key.log'));
+    _sink = _file!.openWrite(mode: FileMode.append);
+    _dayKey = key;
+    try {
+      _bytesSinceRotate = _file!.existsSync() ? _file!.lengthSync() : 0;
+    } catch (_) {
+      _bytesSinceRotate = 0;
+    }
+  }
+
+  /// 跨天自动换文件：旧版只在启动时按日期命名，开着过夜会把后几天的日志
+  /// 全部写进启动那天的文件，14 天清理也会误删
+  static void _ensureToday() {
+    final key = _day(DateTime.now());
+    if (key == _dayKey && _sink != null) return;
+    try {
+      unawaited(_sink?.flush());
+      unawaited(_sink?.close());
+    } catch (_) {}
+    _openToday();
+    _ready = _sink != null;
+  }
+
   static void _flush() {
     _linesSinceFlush = 0;
     final s = _sink;
     if (s == null) return;
     try {
-      unawaited(s.flush());
+      unawaited(s.flush().then<void>((_) {}, onError: (Object _, StackTrace __) {}));
     } catch (_) {}
   }
 
-  /// 外部兜底 flush：只刷盘，不再取消内部定时器（旧实现会把 2s 节流永久杀掉）
+  /// 外部兜底 flush：只刷盘，不再取消内部定时器
   static Future<void> flushNow() async {
     try {
       await _sink?.flush();
@@ -215,100 +290,111 @@ class AppLogger {
       }
       f.renameSync(bak.path);
       _sink = File(f.path).openWrite(mode: FileMode.append);
+      _bytesSinceRotate = 0;
     } catch (_) {
-      _sink = File(f.path).openWrite(mode: FileMode.append);
+      try {
+        _sink = File(f.path).openWrite(mode: FileMode.append);
+      } catch (_) {}
+      _bytesSinceRotate = 0;
     } finally {
       _rotating = false;
     }
   }
 
-  static void _emit(String lv, String message, [String? detail]) {
-    final msg = detail == null || detail.isEmpty ? message : '$message | $detail';
-    final line = LogLine(DateTime.now(), lv, msg);
+  static void _emit(LogLevel lv, String message, [String? detail]) {
+    if (!_accept(lv)) return;
+    final raw = detail == null || detail.isEmpty ? message : '$message | $detail';
+    final line = LogLine(DateTime.now(), lv, _redact(raw));
     _ring.addLast(line);
-    if (_ring.length > _maxRing) _ring.removeFirst();
-    _signalRevision();
-    final lvIndex = (lv == 'E' ? 0 : (lv == 'I' ? 1 : 2));
-    final filterIndex = (level == LogLevel.error ? 0 : (level == LogLevel.info ? 1 : 2));
-    if (lvIndex > filterIndex) return;
-    if (_ready && _sink != null) {
-      try {
-        _sink!.write('${line.text}\n');
-        _linesSinceFlush++;
-        if (_linesSinceFlush >= _flushEveryLines) _flush();
-        _linesSinceRotate++;
-        if (_linesSinceRotate >= 200) {
-          _linesSinceRotate = 0;
-          _rotateIfNeeded();
-        }
-      } catch (_) {}
-    } else {
-      _pending.add(line.text);
-      if (_pending.length > 500) _pending.removeAt(0);
+    while (_ring.length > _maxRing) {
+      _ring.removeFirst();
     }
+    _signalRevision();
+    final text = '${line.text}\n';
+    if (!_ready || _sink == null) {
+      _pending.add(text);
+      if (_pending.length > 500) _pending.removeAt(0);
+      return;
+    }
+    try {
+      _ensureToday();
+      _sink!.write(text);
+      _bytesSinceRotate += utf8.encode(text).length;
+      _linesSinceFlush++;
+      if (_linesSinceFlush >= _flushEveryLines) _flush();
+      if (_bytesSinceRotate >= _rotateBytes) {
+        _bytesSinceRotate = 0;
+        _rotateIfNeeded();
+      }
+    } catch (_) {}
   }
 
   static void error(String message, [Object? err, StackTrace? st]) {
     var detail = '';
     if (err != null) detail = '$err';
-    if (st != null) detail = '$detail\n$st';
-    _emit('E', message, detail);
+    if (st != null) detail = detail.isEmpty ? '$st' : '$detail | $st';
+    _emit(LogLevel.error, message, detail);
   }
 
-  static void info(String message, [String? detail]) => _emit('I', message, detail);
-  static void debug(String message, [String? detail]) => _emit('D', message, detail);
+  static void warn(String message, [String? detail]) => _emit(LogLevel.warn, message, detail);
+  static void info(String message, [String? detail]) => _emit(LogLevel.info, message, detail);
+  static void debug(String message, [String? detail]) => _emit(LogLevel.debug, message, detail);
+  static void trace(String message, [String? detail]) => _emit(LogLevel.trace, message, detail);
 
-  static List<LogLine> tail(int count) {
-    final list = _ring.toList();
+  /// 关键字过滤只影响「读」这一步，不丢已采集的数据
+  static List<LogLine> tail(int count, {String keyword = ''}) {
+    final kw = keyword.trim().toLowerCase();
+    final list = kw.isEmpty
+        ? _ring.toList()
+        : _ring.where((e) => e.message.toLowerCase().contains(kw)).toList();
     if (count >= list.length) return list;
     return list.sublist(list.length - count);
   }
 
   static List<LogLine> get all => _ring.toList();
-  static void setLevel(LogLevel value) => level = value;
+
+  static String textOf({int limit = 2000, String keyword = ''}) =>
+      tail(limit, keyword: keyword).map((e) => e.text).join('\n');
+
+  static void setLevel(LogLevel value) => minLevel = value;
+  static LogLevel get level => minLevel;
   static String levelName(LogLevel value) => value.name;
-  static LogLevel levelFromName(String name) {
-    switch (name) {
-      case 'error':
-        return LogLevel.error;
-      case 'info':
-        return LogLevel.info;
-      default:
-        return LogLevel.all;
-    }
-  }
 
-  static void clear() {
-    _ring.clear();
-    revision.value = revision.value + 1;
-  }
-
-  static void refresh() => revision.value = revision.value + 1;
-
-  /// 清空内存与当天日志文件，并保留“已清空”提示
+  /// 清空内存与当天日志文件（不再往里写"已清空"提示，避免级别过滤不一致）
   static Future<void> clearAll() async {
     _ring.clear();
     revision.value = revision.value + 1;
     try {
       await _sink?.flush();
+      await _sink?.close();
       final f = _file;
-      if (f != null && f.existsSync()) {
-        await _sink?.close();
-        await f.writeAsString('', flush: true);
-        _sink = f.openWrite(mode: FileMode.append);
-      }
+      if (f != null && f.existsSync()) await f.writeAsString('', flush: true);
     } catch (_) {}
-    info('日志已清空');
+    _sink = null;
+    _ready = false;
+    try {
+      _openToday();
+      _ready = _sink != null;
+    } catch (_) {
+      _ready = false;
+    }
   }
 
+  /// 导出全部历史日志（异步读，别在 UI 线程同步扫目录）
   static Future<String> dumpFile() async {
     try {
       final dir = AppPaths.logs;
+      final files = dir
+          .listSync()
+          .whereType<File>()
+          .where((f) => p.basename(f.path).startsWith('app_'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
       final buf = StringBuffer();
-      for (final f in dir.listSync().whereType<File>()) {
+      for (final f in files) {
         buf.writeln('===== ${p.basename(f.path)} =====');
         try {
-          buf.writeln(f.readAsStringSync());
+          buf.writeln(await f.readAsString());
         } catch (_) {}
       }
       return buf.toString();
@@ -711,39 +797,232 @@ const String defaultFishModel = 's2.1-pro-free';
 const List<int> audioBitrateChoices = <int>[64, 128];
 int normalizeBitrate(int v) => v >= 128 ? 128 : 64;
 
-/// 用户自建发音人（可改名、删除）
+/// 发音人类型：内置（来自引擎自带音色表）/ 自建
+enum VoiceKind { builtin, custom }
+
+/// 发音人：与具体引擎解耦。
+/// scope='*' 表示「通用」，任何引擎都能用；scope=engineId 表示只属于该引擎。
+/// 旧版只有 engineId，读取时自动迁移成 scope。
 class VoiceEntry {
   String id;
   String name;
-  String engineId;
+  String scope;
   String voiceId;
   String note;
+  List<String> tags;
+  VoiceKind kind;
+  bool favorite;
+  int order;
+  String createdAt;
+  String updatedAt;
   VoiceEntry({
     required this.id,
     required this.name,
-    required this.engineId,
+    required this.scope,
     required this.voiceId,
     this.note = '',
-  });
+    List<String>? tags,
+    this.kind = VoiceKind.custom,
+    this.favorite = false,
+    this.order = 0,
+    this.createdAt = '',
+    this.updatedAt = '',
+  }) : tags = tags ?? <String>[];
+
+  bool get universal => scope == '*' || scope.trim().isEmpty;
+  bool matches(String engineId) => universal || scope == engineId;
+  String get displayName => name.trim().isEmpty ? voiceId : name;
+
   factory VoiceEntry.fromJson(dynamic raw) {
     final m = asMap(raw);
+    final scopeRaw = asString(m['scope']);
+    final legacyEngine = asString(m['engineId']);
     return VoiceEntry(
-      id: asString(m['id'], DateTime.now().microsecondsSinceEpoch.toString()),
-      name: asString(m['name'], '未命名发音人'),
-      engineId: asString(m['engineId']),
+      id: asString(m['id'], md5Hex('voice|${DateTime.now().microsecondsSinceEpoch}')),
+      name: asString(m['name'], ''),
+      scope: scopeRaw.trim().isEmpty ? (legacyEngine.trim().isEmpty ? '*' : legacyEngine) : scopeRaw,
       voiceId: asString(m['voiceId']),
       note: asString(m['note']),
+      tags: asList(m['tags']).map((e) => asString(e)).where((e) => e.isNotEmpty).toList(),
+      kind: asString(m['kind']) == 'builtin' ? VoiceKind.builtin : VoiceKind.custom,
+      favorite: asBool(m['favorite']),
+      order: asInt(m['order']),
+      createdAt: asString(m['createdAt']),
+      updatedAt: asString(m['updatedAt']),
     );
   }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
-        'engineId': engineId,
+        'scope': scope,
         'voiceId': voiceId,
         'note': note,
+        'tags': tags,
+        'kind': kind.name,
+        'favorite': favorite,
+        'order': order,
+        'createdAt': createdAt,
+        'updatedAt': updatedAt,
       };
   VoiceEntry clone() => VoiceEntry.fromJson(jsonDecode(jsonEncode(toJson())));
+}
+
+/// 发音人库：所有增删改都必须走这里，UI 不再直接改 config.voices
+class VoiceStore {
+  static String newId() =>
+      md5Hex('voice|${DateTime.now().microsecondsSinceEpoch}|${math.Random().nextInt(1 << 31)}');
+
+  /// 某个引擎可见的发音人 = 通用 + 该引擎专属；收藏置顶，再按 order/名称
+  static List<VoiceEntry> list(AppConfig cfg, String engineId, {bool onlyFavorite = false}) {
+    final items = cfg.voices.where((v) => v.matches(engineId)).toList();
+    if (onlyFavorite) items.retainWhere((v) => v.favorite);
+    items.sort((a, b) {
+      if (a.favorite != b.favorite) return a.favorite ? -1 : 1;
+      if (a.order != b.order) return a.order.compareTo(b.order);
+      return a.displayName.compareTo(b.displayName);
+    });
+    return items;
+  }
+
+  static String _norm(String v) => v.trim().toLowerCase();
+
+  /// 校验：空值、同一作用域下重复 ID
+  static String? validate(
+    AppConfig cfg, {
+    required String scope,
+    required String voiceId,
+    String? ignoreId,
+  }) {
+    if (voiceId.trim().isEmpty) return '音色值不能为空';
+    final sc = scope.trim().isEmpty ? '*' : scope.trim();
+    final dup = cfg.voices.any(
+      (v) => v.id != ignoreId && v.scope == sc && _norm(v.voiceId) == _norm(voiceId),
+    );
+    if (dup) return '该作用域下已经有相同音色 ID';
+    return null;
+  }
+
+  /// 返回 null 表示成功，否则是错误提示
+  static String? add(
+    AppConfig cfg, {
+    required String scope,
+    required String name,
+    required String voiceId,
+    String note = '',
+    List<String> tags = const <String>[],
+    VoiceKind kind = VoiceKind.custom,
+  }) {
+    final err = validate(cfg, scope: scope, voiceId: voiceId);
+    if (err != null) return err;
+    final now = DateTime.now().toIso8601String();
+    cfg.voices.add(VoiceEntry(
+      id: newId(),
+      name: name.trim(),
+      scope: scope.trim().isEmpty ? '*' : scope.trim(),
+      voiceId: voiceId.trim(),
+      note: note.trim(),
+      tags: tags,
+      kind: kind,
+      order: cfg.voices.length,
+      createdAt: now,
+      updatedAt: now,
+    ));
+    return null;
+  }
+
+  static String? update(
+    AppConfig cfg,
+    String id, {
+    String? name,
+    String? voiceId,
+    String? scope,
+    String? note,
+    List<String>? tags,
+    bool? favorite,
+    int? order,
+  }) {
+    final idx = cfg.voices.indexWhere((v) => v.id == id);
+    if (idx < 0) return '发音人不存在';
+    final v = cfg.voices[idx];
+    final nextScope = scope == null || scope.trim().isEmpty ? v.scope : scope.trim();
+    final nextVoice = voiceId == null ? v.voiceId : voiceId.trim();
+    final err = validate(cfg, scope: nextScope, voiceId: nextVoice, ignoreId: id);
+    if (err != null) return err;
+    v.scope = nextScope;
+    v.voiceId = nextVoice;
+    if (name != null) v.name = name.trim();
+    if (note != null) v.note = note.trim();
+    if (tags != null) v.tags = tags.where((e) => e.trim().isNotEmpty).toList();
+    if (favorite != null) v.favorite = favorite;
+    if (order != null) v.order = order;
+    v.updatedAt = DateTime.now().toIso8601String();
+    return null;
+  }
+
+  static VoiceEntry? remove(AppConfig cfg, String id) {
+    final idx = cfg.voices.indexWhere((v) => v.id == id);
+    if (idx < 0) return null;
+    return cfg.voices.removeAt(idx);
+  }
+
+  /// 删除引擎时级联：专属发音人转成通用（不丢用户数据），同名冲突则删除
+  static int pruneEngine(AppConfig cfg, String engineId) {
+    var changed = 0;
+    final scoped = cfg.voices.where((v) => v.scope == engineId).toList();
+    for (final v in scoped) {
+      final conflict = cfg.voices.any(
+        (other) => other.id != v.id && other.scope == '*' && _norm(other.voiceId) == _norm(v.voiceId),
+      );
+      if (conflict) {
+        cfg.voices.remove(v);
+      } else {
+        v.scope = '*';
+        v.updatedAt = DateTime.now().toIso8601String();
+      }
+      changed++;
+    }
+    return changed;
+  }
+
+  /// 新装用户先送一个可直接用的 Fish 示例音色（通用作用域）
+  static void ensureDefaults(AppConfig cfg) {
+    final hasFish = cfg.engines.any((e) => e.kind == EngineKind.fish);
+    if (!hasFish) return;
+    if (cfg.voices.any((v) => v.voiceId == defaultFishVoiceId)) return;
+    final now = DateTime.now().toIso8601String();
+    cfg.voices.add(VoiceEntry(
+      id: 'fish_default',
+      name: 'Fish 官方示例音色',
+      scope: '*',
+      voiceId: defaultFishVoiceId,
+      note: '可直接使用，也可改成自己的模型 ID',
+      kind: VoiceKind.builtin,
+      order: 0,
+      createdAt: now,
+      updatedAt: now,
+    ));
+  }
+
+  /// 去重 + 补默认值：读取老配置后调用一次
+  static void migrate(AppConfig cfg) {
+    final seen = <String>{};
+    final keep = <VoiceEntry>[];
+    for (final v in cfg.voices) {
+      if (v.voiceId.trim().isEmpty) continue;
+      if (v.scope.trim().isEmpty) v.scope = '*';
+      final key = '${v.scope}|${_norm(v.voiceId)}';
+      if (!seen.add(key)) continue;
+      if (v.createdAt.isEmpty) v.createdAt = DateTime.now().toIso8601String();
+      if (v.updatedAt.isEmpty) v.updatedAt = v.createdAt;
+      keep.add(v);
+    }
+    for (var i = 0; i < keep.length; i++) {
+      if (keep[i].order == 0) keep[i].order = i;
+    }
+    cfg.voices = keep;
+    ensureDefaults(cfg);
+  }
 }
 
 enum BodyMode { json, text, none }
@@ -1020,29 +1299,95 @@ class Bookmark {
   String id;
   String bookId;
   String bookTitle;
+
+  /// 用户可改的标题；留空时显示「章节 · 时间」
+  String title;
+
+  /// 用户备注（旧版把整句塞进这里，读取时会迁移到 snippet）
+  String note;
+
+  /// 加书签时的那句话（只读展示，不参与编辑）
+  String snippet;
+
+  /// 位置唯一真值；重断句后句子号由它重算
   int charOffset;
   int sentenceIndex;
-  String note;
+  String chapterTitle;
+  int chapterIndex;
+  double percent;
   String createdAt;
+  String updatedAt;
+  String tag;
+  int color;
+  bool pinned;
+
+  /// 当时的朗读参数快照，换音色后仍知道是怎么听的
+  String engineId;
+  String voiceId;
+  double speed;
+
   Bookmark({
     required this.id,
     required this.bookId,
     required this.bookTitle,
     required this.charOffset,
     this.sentenceIndex = 0,
+    this.title = '',
     this.note = '',
+    this.snippet = '',
+    this.chapterTitle = '',
+    this.chapterIndex = -1,
+    this.percent = 0,
     this.createdAt = '',
+    this.updatedAt = '',
+    this.tag = '',
+    this.color = 0,
+    this.pinned = false,
+    this.engineId = '',
+    this.voiceId = '',
+    this.speed = 1.0,
   });
+
+  String get displayTitle {
+    if (title.trim().isNotEmpty) return title.trim();
+    final ch = chapterTitle.trim();
+    if (ch.isNotEmpty) return ch;
+    return snippet.trim().isEmpty ? '书签' : snippet.trim();
+  }
+
+  /// 列表副标题：章节 + 进度 + 备注
+  String get subtitle {
+    final parts = <String>[];
+    if (chapterTitle.trim().isNotEmpty) parts.add(chapterTitle.trim());
+    if (percent > 0) parts.add('${(percent * 100).toStringAsFixed(1)}%');
+    if (note.trim().isNotEmpty) parts.add(note.trim());
+    return parts.join(' · ');
+  }
+
   factory Bookmark.fromJson(dynamic raw) {
     final m = asMap(raw);
+    final oldNote = asString(m['note']);
+    final hasSnippet = m.containsKey('snippet');
     return Bookmark(
-      id: asString(m['id'], md5Hex('${DateTime.now().microsecondsSinceEpoch}')),
+      id: asString(m['id'], md5Hex('bm|${DateTime.now().microsecondsSinceEpoch}')),
       bookId: asString(m['bookId']),
       bookTitle: asString(m['bookTitle']),
       charOffset: asInt(m['charOffset']),
       sentenceIndex: asInt(m['sentenceIndex']),
-      note: asString(m['note']),
+      title: asString(m['title']),
+      note: hasSnippet ? oldNote : '',
+      snippet: hasSnippet ? asString(m['snippet']) : oldNote,
+      chapterTitle: asString(m['chapterTitle']),
+      chapterIndex: asInt(m['chapterIndex'], -1),
+      percent: asDouble(m['percent']),
       createdAt: asString(m['createdAt']),
+      updatedAt: asString(m['updatedAt']),
+      tag: asString(m['tag']),
+      color: asInt(m['color']),
+      pinned: asBool(m['pinned']),
+      engineId: asString(m['engineId']),
+      voiceId: asString(m['voiceId']),
+      speed: asDouble(m['speed'], 1.0),
     );
   }
 
@@ -1050,15 +1395,27 @@ class Bookmark {
         'id': id,
         'bookId': bookId,
         'bookTitle': bookTitle,
+        'title': title,
+        'note': note,
+        'snippet': snippet,
         'charOffset': charOffset,
         'sentenceIndex': sentenceIndex,
-        'note': note,
+        'chapterTitle': chapterTitle,
+        'chapterIndex': chapterIndex,
+        'percent': percent,
         'createdAt': createdAt,
+        'updatedAt': updatedAt,
+        'tag': tag,
+        'color': color,
+        'pinned': pinned,
+        'engineId': engineId,
+        'voiceId': voiceId,
+        'speed': speed,
       };
 }
 
 class AppConfig {
-  int version = 5;
+  int version = 6;
   List<EngineConfig> engines = <EngineConfig>[];
   String activeEngineId = 'ms';
   double speed = 1.75;
@@ -1072,7 +1429,7 @@ class AppConfig {
   /// 并发预读句数（3–10），同时就是播放合成闸门宽度
   int prefetchDepth = 4;
 
-  /// 用户自建发音人
+  /// 发音人库（通用 + 引擎专属，见 VoiceStore）
   List<VoiceEntry> voices = <VoiceEntry>[];
   bool autoCenter = true;
 
@@ -1091,29 +1448,32 @@ class AppConfig {
   List<Bookmark> bookmarks = <Bookmark>[];
   Map<String, int> positions = <String, int>{};
   String lastBookId = '';
-  String logLevel = 'all';
+
+  /// 日志：总开关 / 最低级别 / 关闭时仍保留错误
+  bool logEnabled = true;
+  String logLevel = 'info';
+  bool logKeepErrors = true;
+
   AppConfig() {
     engines = [EngineConfig.microsoft(), EngineConfig.fish(), EngineConfig.customEngine()];
-    ensureDefaultVoices();
+    VoiceStore.ensureDefaults(this);
   }
 
-  /// 新装用户先送一个可直接用的 Fish 示例发音人
-  void ensureDefaultVoices() {
-    final fish = engines.where((e) => e.kind == EngineKind.fish).toList();
-    if (fish.isEmpty) return;
-    final engineId = fish.first.id;
-    if (voices.any((v) => v.voiceId == defaultFishVoiceId)) return;
-    voices.add(VoiceEntry(
-      id: 'fish_default',
-      name: 'Fish 官方示例音色',
-      engineId: engineId,
-      voiceId: defaultFishVoiceId,
-      note: '可直接使用，也可改成自己的模型 ID',
-    ));
+  List<VoiceEntry> voicesOf(String engineId) => VoiceStore.list(this, engineId);
+
+  /// 某引擎下是否还有这个音色（删除发音人后判断是否需要回退）
+  bool hasVoiceValue(String engineId, String voiceId) =>
+      VoiceStore.list(this, engineId).any((v) => v.voiceId == voiceId);
+
+  List<Bookmark> bookmarksOf(String bookId) {
+    final list = bookmarks.where((b) => b.bookId == bookId).toList();
+    list.sort((a, b) {
+      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+      return b.createdAt.compareTo(a.createdAt);
+    });
+    return list;
   }
 
-  List<VoiceEntry> voicesOf(String engineId) =>
-      voices.where((v) => v.engineId == engineId).toList();
   EngineConfig? get activeEngine {
     for (final e in engines) {
       if (e.id == activeEngineId) return e;
@@ -1124,7 +1484,7 @@ class AppConfig {
   factory AppConfig.fromJson(dynamic raw) {
     final m = asMap(raw);
     final cfg = AppConfig();
-    cfg.version = asInt(m['version'], 5);
+    cfg.version = asInt(m['version'], 6);
     final engines = asList(m['engines']).map((e) => EngineConfig.fromJson(e)).toList();
     if (engines.isNotEmpty) cfg.engines = engines;
     cfg.activeEngineId = asString(m['activeEngineId'], cfg.engines.first.id);
@@ -1150,12 +1510,21 @@ class AppConfig {
     cfg.bookmarks = asList(m['bookmarks']).map((e) => Bookmark.fromJson(e)).toList();
     final posRaw = asMap(m['positions']);
     cfg.positions = posRaw.map((k, v) => MapEntry(k, asInt(v)));
+    // 进度双真值修复：positions 缺失时用书架里的 charOffset 兜底，避免"进度条 60% 却从头读"
+    for (final entry in cfg.shelf) {
+      if (!cfg.positions.containsKey(entry.id) && entry.charOffset > 0) {
+        cfg.positions[entry.id] = entry.charOffset;
+      }
+    }
     cfg.lastBookId = asString(m['lastBookId']);
-    cfg.logLevel = asString(m['logLevel'], 'all');
-    final hasVoices = m.containsKey('voices');
+    cfg.logEnabled = asBool(m['logEnabled'], true);
+    cfg.logKeepErrors = asBool(m['logKeepErrors'], true);
+    final lv = asString(m['logLevel'], 'info');
+    cfg.logLevel = lv == 'all' ? 'trace' : lv;
     cfg.voices = asList(m['voices']).map((e) => VoiceEntry.fromJson(e)).toList();
-    // 空数组也要补默认，否则新装用户会看到“没有发音人”
-    if (!hasVoices || cfg.voices.isEmpty) cfg.ensureDefaultVoices();
+    VoiceStore.migrate(cfg);
+    // 版本迁移只做一次：老版本号落盘后，下次启动直接走新结构
+    cfg.version = 6;
     return cfg;
   }
 
@@ -1181,7 +1550,9 @@ class AppConfig {
         'bookmarks': bookmarks.map((e) => e.toJson()).toList(),
         'positions': positions,
         'lastBookId': lastBookId,
+        'logEnabled': logEnabled,
         'logLevel': logLevel,
+        'logKeepErrors': logKeepErrors,
       };
 }
 

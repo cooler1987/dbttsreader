@@ -315,9 +315,9 @@ class Mp3Exporter {
       }
       final target = File(outputPath);
       await target.parent.create(recursive: true);
-      final sink = target.openWrite();
       var bytesWritten = 0;
       var written = 0;
+      final sink = target.openWrite();
       try {
         for (var slot = 0; slot < total; slot++) {
           if (!ok[slot]) continue;
@@ -328,8 +328,17 @@ class Mp3Exporter {
           written++;
         }
         await sink.flush();
-      } finally {
         await sink.close();
+      } catch (e) {
+        // 合并中途失败必须删掉半成品，否则用户拿到的是"看起来成功、实际截断"的 MP3
+        try {
+          await sink.close();
+        } catch (_) {}
+        try {
+          if (await target.exists()) await target.delete();
+        } catch (_) {}
+        onLog?.call('合并失败，已删除半成品文件：$e');
+        rethrow;
       }
       if (written == 0) {
         try {
@@ -685,6 +694,15 @@ class ReaderPlayer extends ChangeNotifier {
       final sentence = book!.sentences[index];
       final key = _key(sentence.text, voice, speed);
       Uint8List? bytes = _cache[key];
+      if (bytes == null && _prefetching.contains(key)) {
+        // 预读已经在合成同一句：等它落地，别重复请求（重复请求就是重复计费）
+        for (var waited = 0; waited < 60; waited++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          if (sid != _session) return;
+          bytes = _cache[key];
+          if (bytes != null || !_prefetching.contains(key)) break;
+        }
+      }
       if (bytes == null) {
         speechState = '合成中';
         _notifyThrottled();
@@ -796,8 +814,10 @@ class ReaderPlayer extends ChangeNotifier {
   }
 
   /// md5 抗碰撞：同音色同语速同长度的句子不再可能命中别人的音频
-  String _key(String text, String voice, double speed) =>
-      md5Hex('$voice|${speed.toStringAsFixed(2)}|${text.length}|$text');
+  String _key(String text, String voice, double speed) {
+    final engineTag = engine?.runtimeType.toString() ?? 'none';
+    return md5Hex('$engineTag|$voice|${speed.toStringAsFixed(2)}|${text.length}|$text');
+  }
   void _put(String key, Uint8List bytes) {
     final old = _cache.remove(key);
     if (old != null) _cacheBytes -= old.length;
@@ -1023,7 +1043,7 @@ class ReaderController extends ChangeNotifier {
   String? _lowerBookId;
   List<BookEntry> get shelf => config.shelf;
   List<Bookmark> get bookmarks => config.bookmarks;
-  List<Bookmark> get currentBookmarks => book == null ? [] : config.bookmarks.where((b) => b.bookId == book!.id).toList();
+  List<Bookmark> get currentBookmarks => book == null ? <Bookmark>[] : config.bookmarksOf(book!.id);
   void _onPlayerChanged() {
     notifyListeners();
   }
@@ -1129,6 +1149,8 @@ class ReaderController extends ChangeNotifier {
     status = '已打开 ${parsed.title}';
     lastError = '';
     config.lastBookId = parsed.id;
+    // 重开/重断句后书签位置按 charOffset 重算，列表里的"第 N 句"不会错位
+    reindexBookmarks(parsed);
     ConfigStore.instance.scheduleSave();
     notifyListeners();
   }
@@ -1211,7 +1233,7 @@ class ReaderController extends ChangeNotifier {
   void _readyForVoice(EngineConfig cfg) {
     if (cfg.voice.trim().isNotEmpty) return;
     if (cfg.kind == EngineKind.fish) {
-      config.ensureDefaultVoices();
+      VoiceStore.ensureDefaults(config);
       final v = config.voicesOf(cfg.id);
       cfg.voice = v.isNotEmpty ? v.first.voiceId : defaultFishVoiceId;
     } else if (cfg.kind == EngineKind.microsoft) {
@@ -1221,14 +1243,15 @@ class ReaderController extends ChangeNotifier {
     }
   }
 
-  /// 音色提交一次到位：只重启一次播放
+  /// 选发音人：通用发音人跟随当前引擎，专属发音人自动切到它所属的引擎
   void selectVoice(VoiceEntry entry) {
-    final cfg = _firstOrNull(config.engines, (e) => e.id == entry.engineId);
+    final targetId = entry.universal ? config.activeEngineId : entry.scope;
+    final cfg = _firstOrNull(config.engines, (e) => e.id == targetId) ?? config.activeEngine;
     if (cfg == null) return;
     cfg.voice = entry.voiceId;
     ConfigStore.instance.scheduleSave();
-    if (config.activeEngineId != entry.engineId) {
-      config.activeEngineId = entry.engineId;
+    if (config.activeEngineId != cfg.id) {
+      config.activeEngineId = cfg.id;
       final tts = EngineFactory.create(cfg);
       engine = tts;
       player.setEngine(tts, preferredVoice: entry.voiceId);
@@ -1255,32 +1278,90 @@ class ReaderController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void addVoice(String engineId, String name, String voiceId, {String note = ''}) {
-    config.voices.add(VoiceEntry(
-      id: md5Hex('${DateTime.now().microsecondsSinceEpoch}'),
-      name: name.trim().isEmpty ? '未命名发音人' : name.trim(),
-      engineId: engineId,
-      voiceId: voiceId.trim(),
+  /// 新增发音人；返回 null 表示成功，否则是给用户看的错误提示
+  String? addVoice({
+    required String scope,
+    required String name,
+    required String voiceId,
+    String note = '',
+    List<String> tags = const <String>[],
+    VoiceKind kind = VoiceKind.custom,
+  }) {
+    final err = VoiceStore.add(
+      config,
+      scope: scope,
+      name: name,
+      voiceId: voiceId,
       note: note,
-    ));
+      tags: tags,
+      kind: kind,
+    );
+    if (err != null) return err;
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+    return null;
+  }
+
+  /// 编辑发音人（改名 / 改音色 / 改作用域 / 备注 / 收藏）
+  String? updateVoice(
+    String id, {
+    String? name,
+    String? voiceId,
+    String? scope,
+    String? note,
+    List<String>? tags,
+    bool? favorite,
+  }) {
+    final err = VoiceStore.update(
+      config,
+      id,
+      name: name,
+      voiceId: voiceId,
+      scope: scope,
+      note: note,
+      tags: tags,
+      favorite: favorite,
+    );
+    if (err != null) return err;
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+    return null;
+  }
+
+  void toggleVoiceFavorite(String id) {
+    final v = _firstOrNull(config.voices, (e) => e.id == id);
+    if (v == null) return;
+    v.favorite = !v.favorite;
+    v.updatedAt = DateTime.now().toIso8601String();
     ConfigStore.instance.scheduleSave();
     notifyListeners();
   }
 
-  void renameVoice(String voiceId, String name, {String? note}) {
-    for (final v in config.voices) {
-      if (v.id == voiceId) {
-        v.name = name;
-        if (note != null) v.note = note;
-      }
+  /// 删除发音人：若正被某个引擎使用，自动回退到该引擎默认音色
+  void removeVoice(String id) {
+    final removed = VoiceStore.remove(config, id);
+    if (removed == null) return;
+    for (final e in config.engines) {
+      if (e.voice != removed.voiceId) continue;
+      if (config.hasVoiceValue(e.id, e.voice)) continue;
+      e.voice = '';
+      _readyForVoice(e);
+    }
+    final cfg = config.activeEngine;
+    if (cfg != null && cfg.voice != player.voice) player.setVoice(cfg.voice);
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+  }
+
+  /// 删除引擎：级联处理它专属的发音人，避免留下孤儿数据
+  void removeEngine(String engineId) {
+    config.engines.removeWhere((e) => e.id == engineId);
+    VoiceStore.pruneEngine(config, engineId);
+    if (config.activeEngineId == engineId) {
+      config.activeEngineId = config.engines.isEmpty ? '' : config.engines.first.id;
     }
     ConfigStore.instance.scheduleSave();
-    notifyListeners();
-  }
-
-  void removeVoice(String voiceId) {
-    config.voices.removeWhere((v) => v.id == voiceId);
-    ConfigStore.instance.scheduleSave();
+    if (config.activeEngineId.isNotEmpty) unawaited(switchEngine(config.activeEngineId));
     notifyListeners();
   }
 
@@ -1345,6 +1426,7 @@ class ReaderController extends ChangeNotifier {
       final updated = BookParser.resegment(parsed, rule);
       final start = updated.sentenceIndexAt(currentOffset);
       book = updated;
+      reindexBookmarks(updated);
       player.attachBook(updated, startIndex: start);
       status = '断句规则已更新（${updated.totalChars} 字 / ${updated.sentences.length} 句）';
     }
@@ -1353,23 +1435,72 @@ class ReaderController extends ChangeNotifier {
   }
 
   // ── 书签 ───────────────────────────────────────────────
-  void addBookmark({String note = ''}) {
+  /// 新建书签：自动记录章节 / 进度 / 原句 / 当时的引擎音色；
+  /// 同一句且双方都没写备注时不重复插入，直接返回已有那条
+  (Bookmark, bool) addBookmark({String title = '', String note = '', String tag = '', int color = 0}) {
     final parsed = book;
-    if (parsed == null) return;
-    config.bookmarks.insert(
-      0,
-      Bookmark(
-        id: md5Hex('${DateTime.now().microsecondsSinceEpoch}'),
-        bookId: parsed.id,
-        bookTitle: parsed.title,
-        charOffset: player.charOffset,
-        sentenceIndex: player.index,
-        note: note.trim().isEmpty
-            ? parsed.sentences[player.index.clamp(0, parsed.sentences.length - 1).toInt()].text
-            : note.trim(),
-        createdAt: DateTime.now().toIso8601String(),
-      ),
+    if (parsed == null) return (Bookmark(id: '', bookId: '', bookTitle: '', charOffset: 0), false);
+    final offset = player.charOffset;
+    final idx = parsed.sentenceIndexAt(offset);
+    if (note.trim().isEmpty && title.trim().isEmpty) {
+      final dup = _firstOrNull(
+        config.bookmarks,
+        (b) => b.bookId == parsed.id && b.sentenceIndex == idx,
+      );
+      if (dup != null) return (dup, false);
+    }
+    final chIdx = parsed.chapterIndexAt(offset);
+    final chTitle = chIdx >= 0 ? parsed.chapters[chIdx].title : '';
+    final percent =
+        parsed.totalChars == 0 ? 0.0 : (offset / parsed.totalChars).clamp(0.0, 1.0).toDouble();
+    final snippet = parsed.sentences.isEmpty
+        ? ''
+        : parsed.sentences[idx.clamp(0, parsed.sentences.length - 1).toInt()].text;
+    final now = DateTime.now().toIso8601String();
+    final cfg = config.activeEngine;
+    final b = Bookmark(
+      id: md5Hex('bm|${DateTime.now().microsecondsSinceEpoch}'),
+      bookId: parsed.id,
+      bookTitle: parsed.title,
+      title: title.trim(),
+      note: note.trim(),
+      snippet: snippet.length > 160 ? '${snippet.substring(0, 160)}…' : snippet,
+      charOffset: offset,
+      sentenceIndex: idx,
+      chapterTitle: chTitle,
+      chapterIndex: chIdx,
+      percent: percent,
+      createdAt: now,
+      updatedAt: now,
+      tag: tag.trim(),
+      color: color,
+      engineId: cfg?.id ?? '',
+      voiceId: player.voice,
+      speed: player.speed,
     );
+    config.bookmarks.insert(0, b);
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+    return (b, true);
+  }
+
+  /// 编辑书签：标题 / 备注 / 标签 / 颜色 / 置顶
+  void updateBookmark(
+    String id, {
+    String? title,
+    String? note,
+    String? tag,
+    int? color,
+    bool? pinned,
+  }) {
+    final b = _firstOrNull(config.bookmarks, (x) => x.id == id);
+    if (b == null) return;
+    if (title != null) b.title = title.trim();
+    if (note != null) b.note = note.trim();
+    if (tag != null) b.tag = tag.trim();
+    if (color != null) b.color = color;
+    if (pinned != null) b.pinned = pinned;
+    b.updatedAt = DateTime.now().toIso8601String();
     ConfigStore.instance.scheduleSave();
     notifyListeners();
   }
@@ -1378,6 +1509,32 @@ class ReaderController extends ChangeNotifier {
     config.bookmarks.removeWhere((b) => b.id == id);
     ConfigStore.instance.scheduleSave();
     notifyListeners();
+  }
+
+  /// 重断句 / 重开文件后，用 charOffset 重算所有书签的句号与章节，避免列表错位
+  void reindexBookmarks(ParsedBook parsed) {
+    var changed = false;
+    for (final b in config.bookmarks.where((b) => b.bookId == parsed.id)) {
+      final idx = parsed.sentenceIndexAt(b.charOffset);
+      final chIdx = parsed.chapterIndexAt(b.charOffset);
+      if (b.sentenceIndex != idx) {
+        b.sentenceIndex = idx;
+        changed = true;
+      }
+      if (b.chapterIndex != chIdx) {
+        b.chapterIndex = chIdx;
+        b.chapterTitle = chIdx >= 0 ? parsed.chapters[chIdx].title : '';
+        changed = true;
+      }
+      final pct = parsed.totalChars == 0
+          ? 0.0
+          : (b.charOffset / parsed.totalChars).clamp(0.0, 1.0).toDouble();
+      if ((b.percent - pct).abs() > 0.0001) {
+        b.percent = pct;
+        changed = true;
+      }
+    }
+    if (changed) ConfigStore.instance.scheduleSave();
   }
 
   Future<void> openBookmark(Bookmark bookmark) async {
@@ -1392,6 +1549,17 @@ class ReaderController extends ChangeNotifier {
     final parsed = book;
     if (parsed == null) return;
     player.jumpTo(parsed.sentenceIndexAt(bookmark.charOffset));
+  }
+
+  /// 全部书签（按书分组页面用）
+  List<Bookmark> get allBookmarks {
+    final list = List<Bookmark>.from(config.bookmarks);
+    list.sort((a, b) {
+      if (a.bookId != b.bookId) return a.bookTitle.compareTo(b.bookTitle);
+      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+      return b.createdAt.compareTo(a.createdAt);
+    });
+    return list;
   }
 
   // ── 搜索 ───────────────────────────────────────────────

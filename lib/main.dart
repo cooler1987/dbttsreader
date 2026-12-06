@@ -12,6 +12,8 @@ import 'ui.dart';
 
 /// 单实例互斥：双开会互相覆盖 config.json、互删临时音频文件。
 /// 用文件锁实现（Windows 上 dart:io 的 lock 走 LockFileEx），锁句柄保持到进程结束。
+/// 这个字段只写不读，作用是端着锁句柄防止它被 GC 提前释放。
+// ignore: unused_element
 RandomAccessFile? _instanceLock;
 Future<bool> _acquireSingleInstance() async {
   try {
@@ -47,7 +49,12 @@ Future<void> main() async {
     return;
   }
   final config = await ConfigStore.instance.load();
-  AppLogger.setLevel(AppLogger.levelFromName(config.logLevel));
+  // 开关 / 级别 / 「关闭后仍保留错误」都来自配置，启动即生效
+  AppLogger.configure(
+    on: config.logEnabled,
+    level: logLevelFromName(config.logLevel),
+    keepErrors: config.logKeepErrors,
+  );
   runApp(TtsReaderApp(controller: ReaderController()));
 }
 
@@ -57,17 +64,17 @@ class _AlreadyRunningApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
+      theme: iosThemeData(IosPalette.from(0xFFF6F1E7)),
       home: Scaffold(
         body: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: const [
-              Icon(Icons.info_outline, size: 40, color: Colors.black45),
+              Icon(Icons.info_outline, size: 40),
               SizedBox(height: 12),
               Text('TTS Reader 已经在运行了', style: TextStyle(fontSize: 15)),
               SizedBox(height: 6),
-              Text('请切换到已打开的窗口；本窗口可直接关闭。',
-                  style: TextStyle(fontSize: 12, color: Colors.black54)),
+              Text('请切换到已打开的窗口；本窗口可直接关闭。', style: TextStyle(fontSize: 12)),
             ],
           ),
         ),
@@ -105,7 +112,7 @@ class _TtsReaderAppState extends State<TtsReaderApp> with WidgetsBindingObserver
   void _flush() {
     try {
       widget.controller.flushPosition();
-      AppLogger.flushNow();
+      unawaited(AppLogger.flushNow());
     } catch (_) {}
   }
 
@@ -121,15 +128,11 @@ class _TtsReaderAppState extends State<TtsReaderApp> with WidgetsBindingObserver
 
   @override
   Widget build(BuildContext context) {
+    final palette = IosPalette.from(widget.controller.config.bgColor);
     return MaterialApp(
       title: 'TTS 朗读器',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF6C7A89),
-        visualDensity: VisualDensity.compact,
-        splashFactory: InkRipple.splashFactory,
-      ),
+      theme: iosThemeData(palette),
       home: HomePage(controller: widget.controller),
     );
   }
