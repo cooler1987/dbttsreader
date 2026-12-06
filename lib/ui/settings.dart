@@ -30,10 +30,19 @@ class _SettingsDialogState extends State<SettingsDialog> {
     _minLen = c.config.rule.minLen;
     _maxLen = c.config.rule.maxLen;
     _applyLogConfig();
+    // 日志刷新走监听回调，不在 build 期间改 TextEditingController
+    AppLogger.revision.addListener(_onLogRevision);
+    _syncLogText();
+  }
+
+  void _onLogRevision() {
+    if (!mounted) return;
+    _syncLogText();
   }
 
   @override
   void dispose() {
+    AppLogger.revision.removeListener(_onLogRevision);
     _termCtrl.dispose();
     _closeCtrl.dispose();
     _logCtrl.dispose();
@@ -241,8 +250,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
             setState(() {});
           },
         ),
-        Padding(
-          padding: const EdgeInsets.only(left: 2, top: 2, bottom: 6),
+        const Padding(
+          padding: EdgeInsets.only(left: 2, top: 2, bottom: 6),
           child: Text('预读只在播放时启动；导出并发是导出对话框的默认值，两者共用同一个请求闸门。',
               style: TextStyle(fontSize: 10.5, color: Colors.black45)),
         ),
@@ -376,7 +385,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
         const _SectionTitle('快捷键'),
         const Text(
           '空格 播放/暂停 · ← / → 上一句/下一句 · Ctrl+F 聚焦搜索 · Ctrl+O 打开文件 · Ctrl+B 添加书签\n'
-          '（输入框内打字时快捷键自动让位）',
+          '（输入框内打字、或有弹窗在最上层时，快捷键自动让位）',
           style: TextStyle(fontSize: 11, color: Colors.black54, height: 1.6),
         ),
       ],
@@ -462,6 +471,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
         _kv('解析缓存', '${formatFileSize(BookCache.totalBytes())} · 最多 ${BookCache.maxBooks} 本 / '
             '${formatFileSize(BookCache.maxTotalBytes)}'),
         _kv('日志保留', '按天分文件，单文件 4MB 轮转，自动清理 14 天前的日志'),
+        _kv('配置备份', '每次写盘保留 config.json.bak；写失败自动回滚，配置损坏时优先用备份恢复'),
+        if (ConfigStore.instance.lastSaveError.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              '⚠ 最近一次配置写盘失败：${ConfigStore.instance.lastSaveError}',
+              style: const TextStyle(fontSize: 11, color: Colors.redAccent, height: 1.5),
+            ),
+          ),
         const SizedBox(height: 10),
         Container(
           padding: const EdgeInsets.all(10),
@@ -477,7 +495,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
               SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '配置备份里包含 Fish / 自定义引擎的 API Key（明文）。分享给别人前请先删掉密钥字段。',
+                  '配置备份可能包含 Fish / 自定义引擎的 API Key（明文）。'
+                  '要分享给别人，导出时请选「不含密钥」，会自动抹掉密钥与明文鉴权头。',
                   style: TextStyle(fontSize: 11, height: 1.5),
                 ),
               ),
@@ -491,8 +510,27 @@ class _SettingsDialogState extends State<SettingsDialog> {
           children: [
             OutlinedButton.icon(
               onPressed: () async {
-                final path = await c.exportBackup();
-                _toast('备份已保存：$path');
+                final choice = await showDialog<String>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('导出配置备份'),
+                    content: const Text(
+                      '备份包含引擎、书架、书签与阅读进度。\n\n'
+                      '要发给别人请选「不含密钥」：会自动抹掉 API Key 与明文鉴权头，'
+                      '模板变量 {{api_key}} 保留，对方填自己的 Key 即可用。',
+                    ),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+                      TextButton(onPressed: () => Navigator.pop(ctx, 'safe'), child: const Text('不含密钥')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(ctx, 'full'), child: const Text('含密钥（自己用）')),
+                    ],
+                  ),
+                );
+                if (choice == null) return;
+                final path = await c.exportBackup(includeSecrets: choice == 'full');
+                if (!mounted) return;
+                _toast(choice == 'full' ? '备份已保存（含密钥，请勿外传）：$path' : '备份已保存（已抹掉密钥）：$path');
               },
               icon: const Icon(Icons.save_alt, size: 16),
               label: const Text('导出配置备份'),
@@ -507,7 +545,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 final path = result?.files.first.path;
                 if (path == null) return;
                 try {
-                  await c.importBackup(File(path).readAsStringSync());
+                  // 异步读：大备份不再卡住 UI 线程
+                  await c.importBackup(await File(path).readAsString());
+                  if (!mounted) return;
                   _engineId = c.config.activeEngineId;
                   _termCtrl.text = c.config.rule.terminators;
                   _closeCtrl.text = c.config.rule.closers;
@@ -573,8 +613,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
     ConfigStore.instance.scheduleSave();
   }
 
-  /// 只读多行 TextField：跨行拖选、Ctrl+A / Ctrl+C、右键复制全都自带，
-  /// 不再是一行一个 SelectableText（旧版根本没法整段复制）
+  /// 只读多行 TextField：跨行拖选、Ctrl+A / Ctrl+C、右键复制全都自带。
+  /// 由 revision 监听回调驱动，不在 build 期间改 controller。
   void _syncLogText() {
     final text = AppLogger.textOf(limit: 1500, keyword: _logKeyword);
     final sel = _logCtrl.selection;
@@ -670,7 +710,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
               SizedBox(
                 width: 210,
                 child: TextField(
-                  onChanged: (v) => setState(() => _logKeyword = v),
+                  onChanged: (v) {
+                    setState(() => _logKeyword = v);
+                    _syncLogText();
+                  },
                   decoration: InputDecoration(
                     hintText: '只看含关键字的行',
                     prefixIcon: Icon(Icons.search_rounded, size: 16, color: p.secondary),
@@ -703,17 +746,34 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     allowedExtensions: const ['txt', 'log'],
                   );
                   if (path == null) return;
+                  final lower = path.toLowerCase();
+                  final target =
+                      (lower.endsWith('.txt') || lower.endsWith('.log')) ? path : '$path.txt';
                   final content = await AppLogger.dumpFile();
-                  await File(path).writeAsString(content, flush: true);
-                  _toast('已导出到 $path');
+                  await File(target).writeAsString(content, flush: true);
+                  if (!mounted) return;
+                  _toast('已导出到 $target');
                 },
               ),
               _logAction(
                 icon: Icons.delete_sweep_outlined,
                 label: '清空',
                 onTap: () async {
+                  final ok = await showDialog<bool>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      title: const Text('清空日志'),
+                      content: const Text('将清空内存日志与当天日志文件，历史日志文件保留。确定继续？'),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+                        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('清空')),
+                      ],
+                    ),
+                  );
+                  if (ok != true) return;
                   await AppLogger.clearAll();
                   if (!mounted) return;
+                  _syncLogText();
                   setState(() {});
                   _toast('日志已清空（内存与当天文件）');
                 },
@@ -741,7 +801,6 @@ class _SettingsDialogState extends State<SettingsDialog> {
             child: ValueListenableBuilder<int>(
               valueListenable: AppLogger.revision,
               builder: (_, __, ___) {
-                _syncLogText();
                 return TextField(
                   controller: _logCtrl,
                   scrollController: _logScroll,
