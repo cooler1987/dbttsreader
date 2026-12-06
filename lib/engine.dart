@@ -118,6 +118,11 @@ abstract class TtsEngine {
 
   /// 合成结果的容器格式，导出时用来判断能否直接拼接
   String get audioFormat => 'mp3';
+
+  /// 播放缓存指纹：默认按类型（无配置引擎够用，切码率会整体清缓存）；
+  /// 带配置的引擎必须覆盖成配置指纹，否则两个同类型引擎会命中彼此的音频。
+  String get signature => runtimeType.toString();
+
   Future<Uint8List> synthesize({
     required String text,
     required String voice,
@@ -357,6 +362,8 @@ class FishEngine implements TtsEngine {
   String get defaultVoice => defaultFishVoiceId;
   @override
   String get audioFormat => config.fishFormat.trim().toLowerCase() == 'wav' ? 'wav' : 'mp3';
+  @override
+  String get signature => EngineFactory.signatureOf(config);
   @override
   Future<Uint8List> synthesize({
     required String text,
@@ -622,6 +629,8 @@ class TemplateRenderer {
 class CustomEngine implements TtsEngine {
   @override
   String get audioFormat => 'mp3';
+  @override
+  String get signature => EngineFactory.signatureOf(config);
   final EngineConfig config;
   CustomEngine(this.config);
   @override
@@ -730,7 +739,9 @@ class CustomEngine implements TtsEngine {
     } on TtsFailure {
       rethrow;
     } catch (e) {
-      throw TtsFailure('响应解析失败（检查响应模式/字段路径）：$e');
+      // 附上服务器返回片段，配置错时不用再盲猜字段路径
+      final preview = utf8.decode(res.bodyBytes.take(200).toList(), allowMalformed: true);
+      throw TtsFailure('响应解析失败（检查响应模式/字段路径）：$e；服务器返回片段：$preview');
     }
     if (audio.isEmpty) throw TtsFailure('响应音频为空');
     watch.stop();
@@ -805,7 +816,8 @@ class CustomEngine implements TtsEngine {
 // ────────────────────────────── cURL 导入 ──────────────────────────────
 class CurlParser {
   static CustomRequest? parse(String input) {
-    final text = input.trim();
+    var text = input.trim();
+    if (text.startsWith('&')) text = text.substring(1).trim(); // PowerShell: & curl.exe ...
     if (!text.toLowerCase().startsWith('curl')) return null;
     final tokens = _tokenize(text);
     String method = '';
@@ -946,11 +958,16 @@ class CurlParser {
         hasToken = true;
         continue;
       }
-      if (c == '\\' && i + 1 < input.length && (input[i + 1] == '\n' || input[i + 1] == '\r')) {
-        i++;
-        continue;
+      // 续行：bash 的 \、cmd 的 ^、PowerShell 的反引号（兼容 \r\n）
+      if ((c == '\\' || c == '^' || c == '`') && i + 1 < input.length) {
+        var j = i + 1;
+        if (input[j] == '\r' && j + 1 < input.length && input[j + 1] == '\n') j++;
+        if (input[j] == '\n' || input[j] == '\r') {
+          i = j;
+          continue;
+        }
       }
-      if (c == '\n' || c == '\r' || c == ' ') {
+      if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
         flush();
         continue;
       }
@@ -973,6 +990,20 @@ class EngineFactory {
       case EngineKind.custom:
         return CustomEngine(config);
     }
+  }
+
+  /// 播放缓存 key 用的引擎指纹：URL / 请求体 / 模型 / 码率 / 路由不同的两个引擎，
+  /// 绝不能命中彼此的音频（旧版只用 runtimeType）。不含 API Key，换 Key 仍可复用缓存。
+  static String signatureOf(EngineConfig c) {
+    final custom = c.custom;
+    final headers = custom.headers.map((h) => '${h.name}:${h.value}').join('|');
+    final raw = <Object>[
+      c.kind.name, c.id, normalizeBitrate(c.bitrate), c.route.key,
+      c.fishModel, c.fishFormat, c.fishLatency,
+      custom.method, custom.url, headers, custom.bodyMode.name,
+      custom.body, custom.responseMode.name, custom.fieldPath,
+    ].join('§');
+    return md5Hex(raw);
   }
 }
 
