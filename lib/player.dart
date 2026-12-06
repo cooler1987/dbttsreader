@@ -34,6 +34,7 @@ class AudioSink {
   String _ownFile = '';
   bool get started => _started;
   bool get usingFallback => _useFileFallback;
+
   Future<void> _ensureInit() async {
     if (_initialized) return;
     _initialized = true;
@@ -56,12 +57,35 @@ class AudioSink {
     }
   }
 
+  /// Windows 上文件可能仍被播放器占用：删不掉的记下来，下次播放/停止时重试，
+  /// 不再"删失败就永久残留在 temp 里"。
+  static final List<String> _pendingDelete = <String>[];
+
+  static void _retryPending() {
+    if (_pendingDelete.isEmpty) return;
+    final keep = <String>[];
+    for (final path in _pendingDelete) {
+      try {
+        final f = File(path);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {
+        keep.add(path);
+      }
+    }
+    _pendingDelete
+      ..clear()
+      ..addAll(keep.length > 40 ? keep.sublist(keep.length - 40) : keep);
+  }
+
   Future<void> _removeOwnFile() async {
+    _retryPending();
     if (_ownFile.isEmpty) return;
     try {
       final f = File(_ownFile);
       if (f.existsSync()) f.deleteSync();
-    } catch (_) {}
+    } catch (_) {
+      if (!_pendingDelete.contains(_ownFile)) _pendingDelete.add(_ownFile);
+    }
     _ownFile = '';
   }
 
@@ -105,6 +129,7 @@ class AudioSink {
   }
 
   bool isPaused() => _state == PlayerState.paused;
+
   Future<void> stop() async {
     _gen++;
     _started = false;
@@ -200,6 +225,7 @@ class Mp3Exporter {
   /// 逐句合成 → 临时分片 → 流式合并。
   /// 确定性失败（非 MP3 / 欠费 / 配置错）立即熔断，不再把整章合成完白烧额度；
   /// 可重试错误（网络 / 429 / 5xx）才重试。导出与播放共享同一个并发闸门。
+  /// stopOnFailure=true 时任何一句最终失败都中止整次导出，不产出缺句音频。
   static Future<ExportReport> export({
     required ParsedBook book,
     required TtsEngine engine,
@@ -210,6 +236,7 @@ class Mp3Exporter {
     required int endIndex,
     int concurrency = 4,
     int retries = 3,
+    bool stopOnFailure = false,
     Semaphore? gate,
     void Function(int done, int total, double ratio)? onProgress,
     bool Function()? isCancelled,
@@ -230,17 +257,23 @@ class Mp3Exporter {
     var abortMessage = '';
     final failedIndexes = <int>[];
     final workers = math.min(concurrency.clamp(1, 16), math.max(1, total));
+    bool cancelledNow() => isCancelled?.call() ?? false;
+
     Future<void> runWorker() async {
       while (true) {
-        if (abort || (isCancelled?.call() ?? false)) return;
+        if (abort || cancelledNow()) return;
         final slot = cursor++;
         if (slot >= total) return;
         final index = from + slot;
         Uint8List? data;
         for (var attempt = 1; attempt <= retries; attempt++) {
-          if (abort) return;
+          if (abort || cancelledNow()) return;
           try {
-            await gate?.acquire();
+            // 闸门可取消：排队中点取消能立刻退出，不再卡在 acquire 上
+            if (gate != null) {
+              final got = await gate.acquire(isCancelled: () => abort || cancelledNow());
+              if (!got) return;
+            }
             Uint8List raw;
             try {
               raw = await engine.synthesize(
@@ -268,17 +301,27 @@ class Mp3Exporter {
             final fatal = e is TtsFailure && !e.retryable;
             if (fatal) {
               onLog?.call('第 ${index + 1} 句失败（不可重试）：$e');
+              if (stopOnFailure) {
+                abort = true;
+                abortMessage = '第 ${index + 1} 句合成失败，已按「立即停止」中止：$e';
+                return;
+              }
               break;
             }
             if (attempt >= retries) {
               onLog?.call('第 ${index + 1} 句连续 $retries 次失败：$e');
+              if (stopOnFailure) {
+                abort = true;
+                abortMessage = '第 ${index + 1} 句连续 $retries 次失败，已按「立即停止」中止：$e';
+                return;
+              }
             } else {
               onLog?.call('第 ${index + 1} 句第 $attempt 次失败，稍后重试：$e');
               await Future<void>.delayed(Duration(milliseconds: 350 * attempt));
             }
           }
         }
-        if (abort) return;
+        if (abort || cancelledNow()) return;
         if (data == null) {
           failed++;
           failedIndexes.add(index);
@@ -295,9 +338,9 @@ class Mp3Exporter {
 
     try {
       await Future.wait(List<Future<void>>.generate(workers, (_) => runWorker()));
+      failedIndexes.sort();
       if (abort) throw Exception(abortMessage);
-      final cancelled = isCancelled?.call() ?? false;
-      if (cancelled) {
+      if (cancelledNow()) {
         return ExportReport(
           path: outputPath,
           bytes: 0,
@@ -317,9 +360,15 @@ class Mp3Exporter {
       await target.parent.create(recursive: true);
       var bytesWritten = 0;
       var written = 0;
+      var mergeCancelled = false;
       final sink = target.openWrite();
       try {
         for (var slot = 0; slot < total; slot++) {
+          // 合并阶段也能取消：长书合并要几十秒，不能点了取消还继续写盘
+          if (cancelledNow()) {
+            mergeCancelled = true;
+            break;
+          }
           if (!ok[slot]) continue;
           final chunk = File(p.join(tmpDir.path, '${(slot + 1).toString().padLeft(6, '0')}.mp3'));
           if (!await chunk.exists()) continue;
@@ -339,6 +388,22 @@ class Mp3Exporter {
         } catch (_) {}
         onLog?.call('合并失败，已删除半成品文件：$e');
         rethrow;
+      }
+      if (mergeCancelled) {
+        try {
+          if (await target.exists()) await target.delete();
+        } catch (_) {}
+        onLog?.call('合并阶段被取消，已删除半成品文件');
+        return ExportReport(
+          path: outputPath,
+          bytes: 0,
+          written: 0,
+          failed: failed,
+          total: total,
+          failedIndexes: failedIndexes,
+          cancelled: true,
+          elapsed: watch.elapsed,
+        );
       }
       if (written == 0) {
         try {
@@ -472,6 +537,7 @@ class ReaderPlayer extends ChangeNotifier {
   bool _sleepEndOfChapter = false;
   Timer? _sleepTimer;
   Timer? _notifyTimer;
+  Timer? _jumpTimer;
   String? _pendingError;
 
   /// 导出与播放共享同一个并发闸门，避免边听边导出时请求量翻倍触发限流
@@ -498,6 +564,7 @@ class ReaderPlayer extends ChangeNotifier {
   int get bufferedCount => _cache.length;
   int get bufferedBytes => _cacheBytes;
   int get prefetchTarget => math.min(total, prefetchDepth);
+
   String get sleepLabel {
     if (_sleepUntil == null && !_sleepEndOfChapter) return '关闭';
     if (_sleepEndOfChapter) return '读完本章暂停';
@@ -509,6 +576,7 @@ class ReaderPlayer extends ChangeNotifier {
   /// 变更书籍/引擎/音色时必须让旧的会话彻底退出，避免两条 _loop 争抢音频
   void _abortSession() {
     _session++;
+    _jumpTimer?.cancel();
   }
 
   // ── 绑定 ────────────────────────────────────────────────
@@ -569,6 +637,8 @@ class ReaderPlayer extends ChangeNotifier {
 
   void setPrefetchDepth(int value) {
     prefetchDepth = value.clamp(3, 10).toInt();
+    // 旧闸门不强行销毁：仍在跑的请求会把名额还回旧闸门（调用处已用局部变量捕获），
+    // 旧闸门自然排空后被回收，新请求走新闸门。
     _gate = Semaphore(math.max(2, prefetchDepth));
     _notify();
   }
@@ -595,9 +665,12 @@ class ReaderPlayer extends ChangeNotifier {
       return;
     }
     if (from != null) index = from.clamp(0, total - 1).toInt();
+    _jumpTimer?.cancel();
     _active = true;
     _paused = false;
     _error = '';
+    // 用户修好配置 / 充值后点重试，必须解除上一次确定性失败造成的预读阻塞
+    _prefetchBlocked = false;
     speechState = '合成中';
     final sid = ++_session;
     _notify();
@@ -614,6 +687,7 @@ class ReaderPlayer extends ChangeNotifier {
       resume();
       return;
     }
+    _jumpTimer?.cancel();
     _paused = true;
     unawaited(_sink.pause());
     speechState = '已暂停';
@@ -646,6 +720,8 @@ class ReaderPlayer extends ChangeNotifier {
 
   void stop() {
     _session++;
+    _jumpTimer?.cancel();
+    _gate.abortWaiting();
     _active = false;
     _paused = false;
     speechState = '已停止';
@@ -664,7 +740,8 @@ class ReaderPlayer extends ChangeNotifier {
   }
 
   /// 跳转不再粗暴停播：正在朗读时从目标句继续播；没在播才只移动位置。
-  /// 搜索定位 / 大纲跳转不会打断听书。
+  /// 连续点大纲 / 搜索结果 / 拖进度条时做 160ms 防抖：位置立刻更新，
+  /// 但只让最后一次真正发起合成，避免一路点过去每句都计费。
   void jumpTo(int target, {bool autoplay = true}) {
     if (total == 0) return;
     final t = target.clamp(0, total - 1).toInt();
@@ -673,8 +750,14 @@ class ReaderPlayer extends ChangeNotifier {
     _error = '';
     _notify();
     _savePositionSoon();
+    _jumpTimer?.cancel();
     if (autoplay || _active) {
-      play(from: t);
+      speechState = '定位中';
+      _notify();
+      _jumpTimer = Timer(const Duration(milliseconds: 160), () {
+        if (total == 0) return;
+        play(from: index);
+      });
     } else {
       speechState = '就绪';
       _notify();
@@ -709,11 +792,14 @@ class ReaderPlayer extends ChangeNotifier {
         var synthAttempt = 0;
         while (true) {
           try {
-            await _gate.acquire();
+            // 局部捕获闸门：中途改预读句数会换闸门对象，名额必须还回同一个
+            final gate = _gate;
+            final got = await gate.acquire(isCancelled: () => sid != _session || !_active);
+            if (!got) return;
             try {
               bytes = await engine!.synthesize(text: sentence.text, voice: voice, speed: speed);
             } finally {
-              _gate.release();
+              gate.release();
             }
             if (sid != _session) return;
             _put(key, bytes);
@@ -730,7 +816,8 @@ class ReaderPlayer extends ChangeNotifier {
               continue;
             }
             _error = '$e';
-            AppLogger.error('合成失败：${sentence.text.substring(0, math.min(20, sentence.text.length))}', e, st);
+            // 隐私：日志只记句号与长度，不落任何正文内容
+            AppLogger.error('合成失败（第 ${index + 1}/$total 句，${sentence.text.length} 字）', e, st);
             speechState = '出错';
             _active = false;
             _notify();
@@ -813,11 +900,13 @@ class ReaderPlayer extends ChangeNotifier {
     _savePositionSoon();
   }
 
-  /// md5 抗碰撞：同音色同语速同长度的句子不再可能命中别人的音频
+  /// md5 抗碰撞 + 引擎配置指纹：两个同类型但 URL / 模型 / 码率不同的引擎，
+  /// 绝不会命中彼此的音频（旧版只用 runtimeType）。
   String _key(String text, String voice, double speed) {
-    final engineTag = engine?.runtimeType.toString() ?? 'none';
+    final engineTag = engine?.signature ?? 'none';
     return md5Hex('$engineTag|$voice|${speed.toStringAsFixed(2)}|${text.length}|$text');
   }
+
   void _put(String key, Uint8List bytes) {
     final old = _cache.remove(key);
     if (old != null) _cacheBytes -= old.length;
@@ -861,7 +950,9 @@ class ReaderPlayer extends ChangeNotifier {
     if (_prefetching.contains(key) || _cache.containsKey(key)) return;
     _prefetching.add(key);
     try {
-      await _gate.acquire();
+      final gate = _gate;
+      final got = await gate.acquire(isCancelled: () => epoch != _epoch || !_active);
+      if (!got) return;
       try {
         final bytes = await engine!.synthesize(text: text, voice: voiceSnapshot, speed: speedSnapshot);
         if (epoch == _epoch && voiceSnapshot == voice && speedSnapshot == speed) {
@@ -869,11 +960,11 @@ class ReaderPlayer extends ChangeNotifier {
           AppLogger.debug('预读完成 ${i + 1}/$total ${formatFileSize(bytes.length)}');
         }
       } finally {
-        _gate.release();
+        gate.release();
       }
     } catch (e) {
       if (e is TtsFailure && !e.retryable) {
-        // 欠费 / 配置错：继续预读只会反复失败，暂停预读等用户处理
+        // 欠费 / 配置错：继续预读只会反复失败，暂停预读等用户处理（点播放/重试会解除）
         _prefetchBlocked = true;
         AppLogger.debug('预读遇到确定性失败，暂停预读', '$e');
       } else {
@@ -957,6 +1048,7 @@ class ReaderPlayer extends ChangeNotifier {
   // ── 位置同步 ───────────────────────────────────────────
   void Function(int charOffset, int sentenceIndex)? onProgress;
   Timer? _saveTimer;
+
   void _savePositionSoon() {
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 600), () {
@@ -986,6 +1078,8 @@ class ReaderPlayer extends ChangeNotifier {
   Future<void> disposePlayer() async {
     _session++;
     _cancelSleep();
+    _jumpTimer?.cancel();
+    _gate.abortWaiting();
     _notifyTimer?.cancel();
     _saveTimer?.cancel();
     await _sink.dispose();
@@ -1041,9 +1135,11 @@ class ReaderController extends ChangeNotifier {
   String searchQuery = '';
   String? _lowerCache;
   String? _lowerBookId;
+
   List<BookEntry> get shelf => config.shelf;
   List<Bookmark> get bookmarks => config.bookmarks;
   List<Bookmark> get currentBookmarks => book == null ? <Bookmark>[] : config.bookmarksOf(book!.id);
+
   void _onPlayerChanged() {
     notifyListeners();
   }
@@ -1103,6 +1199,68 @@ class ReaderController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 文件可能在解析后被移动 / 删除：读大小失败不能把整次打开搞崩
+  int _fileSize(String path) {
+    try {
+      return File(path).lengthSync();
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// 多选 / 拖拽多本：只解析并加入书架，不逐本切换当前书。
+  /// 避免"选了 5 本，最后只看到第 5 本"，也避免反复重建播放器与重复预读。
+  Future<int> addFiles(List<String> paths) async {
+    if (paths.isEmpty) return 0;
+    loading = true;
+    var okCount = 0;
+    var failCount = 0;
+    try {
+      for (var i = 0; i < paths.length; i++) {
+        status = '批量加入 ${i + 1}/${paths.length}…';
+        notifyListeners();
+        try {
+          final parsed = await BookParser.parseFile(paths[i], config.rule);
+          final exist = _firstOrNull(config.shelf, (e) => e.id == parsed.id);
+          if (exist == null) {
+            config.shelf.insert(
+              0,
+              BookEntry(
+                id: parsed.id,
+                title: parsed.title,
+                path: paths[i],
+                format: parsed.format,
+                size: _fileSize(paths[i]),
+                totalChars: parsed.totalChars,
+                charOffset: config.positions[parsed.id] ?? 0,
+                addedAt: DateTime.now().toIso8601String(),
+                fingerprint: parsed.fingerprint,
+              ),
+            );
+          } else {
+            exist
+              ..path = paths[i]
+              ..title = parsed.title
+              ..totalChars = parsed.totalChars
+              ..fingerprint = parsed.fingerprint
+              ..size = _fileSize(paths[i]);
+          }
+          okCount++;
+        } catch (e, st) {
+          failCount++;
+          AppLogger.error('批量加入失败：${paths[i]}', e, st);
+        }
+      }
+    } finally {
+      loading = false;
+    }
+    status = failCount == 0 ? '已加入 $okCount 本到书架' : '加入 $okCount 本，失败 $failCount 本（详见日志）';
+    lastError = '';
+    ConfigStore.instance.scheduleSave();
+    notifyListeners();
+    return okCount;
+  }
+
   void _applyParsed(ParsedBook parsed, {required String path, required bool addToShelf}) {
     book = parsed;
     final savedOffset = config.positions[parsed.id] ?? 0;
@@ -1114,7 +1272,7 @@ class ReaderController extends ChangeNotifier {
         title: parsed.title,
         path: path,
         format: parsed.format,
-        size: path.isEmpty ? parsed.totalChars : File(path).lengthSync(),
+        size: path.isEmpty ? parsed.totalChars : _fileSize(path),
         totalChars: parsed.totalChars,
         charOffset: savedOffset,
         addedAt: DateTime.now().toIso8601String(),
@@ -1127,9 +1285,7 @@ class ReaderController extends ChangeNotifier {
       entry.title = parsed.title;
       if (path.isNotEmpty) {
         entry.path = path;
-        try {
-          entry.size = File(path).lengthSync();
-        } catch (_) {}
+        entry.size = _fileSize(path);
       }
     }
     _active = entry;
@@ -1241,6 +1397,30 @@ class ReaderController extends ChangeNotifier {
     } else {
       cfg.voice = 'default';
     }
+  }
+
+  /// 主界面显示发音人「名称」而不是 ID：
+  /// 本引擎专属条目 → 通用条目 → 微软内置音色表 → 最后才退回原始 ID
+  String voiceDisplayName(String voiceId) {
+    final id = voiceId.trim();
+    if (id.isEmpty) return '音色';
+    final engineId = config.activeEngineId;
+    VoiceEntry? scoped;
+    VoiceEntry? universal;
+    for (final v in config.voices) {
+      if (v.voiceId != id) continue;
+      if (v.scope == engineId) {
+        scoped ??= v;
+      } else if (v.universal) {
+        universal ??= v;
+      }
+    }
+    final hit = scoped ?? universal;
+    if (hit != null && hit.name.trim().isNotEmpty) return hit.name.trim();
+    for (final m in defaultMsVoices46) {
+      if (m.shortName == id) return '${m.tag}·${m.gender == 'Female' ? '女' : '男'}';
+    }
+    return id;
   }
 
   /// 选发音人：通用发音人跟随当前引擎，专属发音人自动切到它所属的引擎
@@ -1428,6 +1608,8 @@ class ReaderController extends ChangeNotifier {
       book = updated;
       reindexBookmarks(updated);
       player.attachBook(updated, startIndex: start);
+      // 新规则的断句结果落缓存：下次打开同一本书直接命中，不再重解析源文件
+      if (!updated.ephemeral) unawaited(BookCache.save(updated));
       status = '断句规则已更新（${updated.totalChars} 字 / ${updated.sentences.length} 句）';
     }
     ConfigStore.instance.scheduleSave();
@@ -1484,7 +1666,8 @@ class ReaderController extends ChangeNotifier {
     return (b, true);
   }
 
-  /// 编辑书签：标题 / 备注 / 标签 / 颜色 / 置顶
+  /// 编辑书签：标题 / 备注 / 标签 / 颜色 / 置顶。
+  /// 传 null 表示"这次不改这个字段"，调用方据此避免用空值覆盖已有内容。
   void updateBookmark(
     String id, {
     String? title,
@@ -1563,7 +1746,7 @@ class ReaderController extends ChangeNotifier {
   }
 
   // ── 搜索 ───────────────────────────────────────────────
-  /// 全文小写版本按书缓存一次，避免每次按键都重建
+  /// 全文小写版本按书缓存一次，避免每次按键都重建（仅中小书；超大书走分块扫描）
   String _lowerOf(ParsedBook parsed) {
     if (_lowerBookId == parsed.id && _lowerCache != null) return _lowerCache!;
     _lowerBookId = parsed.id;
@@ -1581,20 +1764,48 @@ class ReaderController extends ChangeNotifier {
       return 0;
     }
     final needle = query.toLowerCase();
-    final lower = _lowerOf(parsed);
     final hits = <SearchHit>[];
-    var start = 0;
-    while (hits.length < 2000) {
-      final idx = lower.indexOf(needle, start);
-      if (idx < 0) break;
-      final end = idx + needle.length;
+    final text = parsed.fullText;
+    void addHit(int gs, int ge) {
+      if (ge > text.length) return;
       hits.add(SearchHit(
-        start: idx,
-        end: end,
-        sentence: parsed.sentenceIndexAt(idx),
-        preview: _previewAt(parsed, idx, end),
+        start: gs,
+        end: ge,
+        sentence: parsed.sentenceIndexAt(gs),
+        preview: _previewAt(parsed, gs, ge),
       ));
-      start = idx + math.max(1, needle.length);
+    }
+
+    if (text.length > 1500000) {
+      // 超大书不再常驻一份全文小写副本（内存直接翻倍），改分块扫描；
+      // 块间重叠 needle.length-1，避免漏掉跨块命中，并按起点去重。
+      const chunk = 262144;
+      final overlap = math.min(chunk ~/ 2, math.max(1, needle.length - 1));
+      var base = 0;
+      while (base < text.length && hits.length < 2000) {
+        final end = math.min(text.length, base + chunk);
+        final lower = text.substring(base, end).toLowerCase();
+        var start = 0;
+        while (hits.length < 2000) {
+          final idx = lower.indexOf(needle, start);
+          if (idx < 0) break;
+          final gs = base + idx;
+          start = idx + math.max(1, needle.length);
+          if (hits.isNotEmpty && gs <= hits.last.start) continue;
+          addHit(gs, gs + needle.length);
+        }
+        if (end >= text.length) break;
+        base = end - overlap;
+      }
+    } else {
+      final lower = _lowerOf(parsed);
+      var start = 0;
+      while (hits.length < 2000) {
+        final idx = lower.indexOf(needle, start);
+        if (idx < 0) break;
+        addHit(idx, idx + needle.length);
+        start = idx + math.max(1, needle.length);
+      }
     }
     searchHits = hits;
     searchCursor = -1;
@@ -1674,6 +1885,7 @@ class ReaderController extends ChangeNotifier {
     required int fromIndex,
     required int toIndex,
     int concurrency = 4,
+    bool stopOnFailure = false,
     TtsEngine? engineOverride,
     String? voiceOverride,
     double? speedOverride,
@@ -1693,6 +1905,7 @@ class ReaderController extends ChangeNotifier {
       startIndex: fromIndex,
       endIndex: toIndex,
       concurrency: concurrency,
+      stopOnFailure: stopOnFailure,
       gate: player.gate,
       onProgress: onProgress,
       isCancelled: isCancelled,
@@ -1700,10 +1913,15 @@ class ReaderController extends ChangeNotifier {
     );
   }
 
-  Future<String> exportBackup() async {
+  /// includeSecrets=false 时导出「不含密钥」的备份，可安全分享给别人
+  Future<String> exportBackup({bool includeSecrets = true}) async {
     final stamp = fileStamp(DateTime.now());
-    final file = File(p.join(AppPaths.configDir.path, 'backup_$stamp.json'));
-    await file.writeAsString(BackupService.export(config), flush: true);
+    final name = includeSecrets ? 'backup_$stamp.json' : 'backup_${stamp}_safe.json';
+    final file = File(p.join(AppPaths.configDir.path, name));
+    await file.writeAsString(
+      BackupService.export(config, includeSecrets: includeSecrets),
+      flush: true,
+    );
     return file.path;
   }
 
@@ -1741,6 +1959,7 @@ class ReaderController extends ChangeNotifier {
   }
 
   int cacheBytes() => BookCache.totalBytes();
+
   void flushPosition() {
     player.flushProgress();
     unawaited(ConfigStore.instance.saveNow());
