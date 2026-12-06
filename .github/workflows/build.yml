@@ -40,7 +40,7 @@ jobs:
           restore-keys: pub-${{ runner.os }}-
       - name: 生成 Windows runner 骨架
         # 仓库里只有 lib/ 与 pubspec.yaml，需要先补齐 windows/ 平台目录。
-        # 在临时子目录里生成，只把 windows/ 拷回来，绝不会动 lib/、pubspec.yaml。
+        # 在临时子目录里生成，只把 windows/ 拷回来，绝不会动 lib/、test/、pubspec.yaml。
         run: |
           flutter create --platforms=windows --project-name tts_reader .win_tmp
           if (-not (Test-Path ".win_tmp\windows")) { throw "windows 模板生成失败" }
@@ -60,6 +60,9 @@ jobs:
       - name: 静态检查
         # 只把 error 当失败；info/warning 只打印，避免风格类提示卡住出包
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - name: 单元测试
+        # 断句 / 章节 / 配置迁移 / MP3 拼接 / cURL / 闸门，任何一条挂掉就不出包
+        run: flutter test --no-pub
       - name: 构建 Release
         run: flutter build windows --release
       - name: 读取版本号
