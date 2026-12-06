@@ -32,7 +32,6 @@ class _HomePageState extends State<HomePage> {
   Map<int, List<List<int>>> _hitRanges = <int, List<List<int>>>{};
   String _hitText = '';
   String _lastErrorShown = '';
-
   @override
   void initState() {
     super.initState();
@@ -54,7 +53,6 @@ class _HomePageState extends State<HomePage> {
   Color _fg() => c.config.autoInvertText
       ? Color(contrastTextOn(c.config.bgColor))
       : Color(c.config.fgColor);
-
   String _signOf() {
     final b = c.book;
     if (b == null) return '';
@@ -298,6 +296,7 @@ class _HomePageState extends State<HomePage> {
     _toast('已复制$label，共 ${text.length} 字');
   }
 
+  /// 多选时只批量入架，不逐本切换当前书（避免"选了 5 本只看到第 5 本"）
   Future<void> _pickFile() async {
     final result = await FilePicker.platform.pickFiles(
       dialogTitle: '选择 TXT / Markdown / EPUB / DOCX（直接读取原文件，不复制）',
@@ -306,10 +305,14 @@ class _HomePageState extends State<HomePage> {
       allowMultiple: true,
     );
     if (result == null) return;
-    for (final f in result.files) {
-      if (f.path == null) continue;
-      await c.openPath(f.path!);
+    final paths = result.files.map((f) => f.path).whereType<String>().toList();
+    if (paths.isEmpty) return;
+    if (paths.length == 1) {
+      await c.openPath(paths.first);
+      return;
     }
+    final n = await c.addFiles(paths);
+    if (mounted) _toast('已加入 $n 本到书架（未切换当前阅读）');
   }
 
   Future<void> _importClipboard() async {
@@ -345,13 +348,18 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() {});
   }
 
+  /// 导出对话框禁止点遮罩关闭：否则任务会被丢到后台继续烧额度
   Future<void> _exportMp3() async {
     final book = c.book;
     if (book == null || book.sentences.isEmpty) {
       _toast('先打开一本书');
       return;
     }
-    await showDialog<void>(context: context, builder: (_) => ExportDialog(controller: c));
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ExportDialog(controller: c),
+    );
   }
 
   /// 语速：拖动只改本地显示，松手才提交（旧版每 tick 重启播放 + 清缓存 + 重新合成）
@@ -496,6 +504,9 @@ class _HomePageState extends State<HomePage> {
 
   void _kb(VoidCallback action) {
     if (_isTyping()) return;
+    // 有对话框/弹窗在最上层时，空格与方向键交给弹窗，不再误触播放
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
     action();
   }
 
@@ -539,13 +550,21 @@ class _HomePageState extends State<HomePage> {
             onDragExited: (_) => setState(() => _dragging = false),
             onDragDone: (detail) async {
               setState(() => _dragging = false);
+              final accepted = <String>[];
               for (final file in detail.files) {
                 final ext = p.extension(file.path).toLowerCase();
                 if (['.txt', '.md', '.markdown', '.epub', '.docx'].contains(ext)) {
-                  await c.openPath(file.path);
+                  accepted.add(file.path);
                 } else {
                   _toast('不支持的格式：$ext');
                 }
+              }
+              if (accepted.isEmpty) return;
+              if (accepted.length == 1) {
+                await c.openPath(accepted.first);
+              } else {
+                final n = await c.addFiles(accepted);
+                if (mounted) _toast('已加入 $n 本到书架（未切换当前阅读）');
               }
             },
             child: Stack(
@@ -907,7 +926,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   String _fmtSize(BookEntry e) => e.size > 0 ? formatFileSize(e.size) : '大小未知';
-
   Widget _shelfRow(BookEntry entry, Color fg) {
     final active = c.book?.id == entry.id;
     final percent = (entry.progress * 100).toStringAsFixed(0);
@@ -1370,18 +1388,43 @@ class _HomePageState extends State<HomePage> {
       return Center(child: Text('解析中…', style: TextStyle(fontSize: 13, color: fg.withAlpha(150))));
     }
     final hits = _hitsFor();
-    final sideWidth = math.max(24.0, (MediaQuery.sizeOf(context).width - 900) / 2);
-    return ScrollablePositionedList.builder(
+    final sideWidth = math.max(24.0, (MediaQuery.sizeOf(context).width - 940) / 2);
+    final list = ScrollablePositionedList.builder(
       key: ValueKey('reader_${book.id}_${book.ruleSign}'),
       itemCount: book.paragraphCount,
       itemScrollController: _itemScroll,
       itemPositionsListener: _itemPositions,
       initialScrollIndex: _initialPara.clamp(0, math.max(0, book.paragraphCount - 1)).toInt(),
       initialAlignment: 0.0,
-      padding: EdgeInsets.fromLTRB(sideWidth, 18, sideWidth, 96),
+      padding: EdgeInsets.fromLTRB(sideWidth, 18, sideWidth + 24, 96),
       itemBuilder: (context, i) => LayoutBuilder(
         builder: (ctx, cons) => _buildParagraph(i, fg, hits, cons.maxWidth),
       ),
+    );
+    return Stack(
+      children: [
+        Positioned.fill(child: list),
+        Positioned(
+          top: 10,
+          bottom: 10,
+          right: 3,
+          child: _ProgressRail(
+            controller: c,
+            color: fg,
+            accent: Color(c.config.highlightColor),
+            onDragPreview: (offset) {
+              // 拖动过程只滚动正文，不发起任何合成（拖着进度条不会疯狂计费）
+              _jumpToParagraph(book.paragraphIndexAtOffset(offset), align: 0.3, animate: false);
+            },
+            onSeek: (offset) {
+              final idx = book.sentenceIndexAt(offset);
+              c.player.jumpTo(idx, autoplay: c.player.playing);
+              _jumpToParagraph(book.paragraphOfSentence(idx), align: 0.3, animate: false);
+              setState(() {});
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -1972,11 +2015,186 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  /// 控制条显示发音人「名称」：用户备注名 → 内置音色中文名 → 最后才是 ID
   String _voiceShortName(String voice) {
-    if (voice.isEmpty) return '音色';
-    if (voice.length > 22) return '${voice.substring(0, 20)}…';
-    final parts = voice.split('-');
-    if (parts.length >= 2 && parts.first.length <= 3) return parts.last.replaceAll('Neural', '');
-    return voice;
+    final name = c.voiceDisplayName(voice);
+    if (name.isEmpty) return '音色';
+    if (name.length <= 14) return name;
+    return '${name.substring(0, 13)}…';
+  }
+}
+
+/// 全文进度导航条：显示全书进度 + 章节刻度，可单击定位、可上下拖动。
+/// 拖动中只预览滚动（不发起合成），松手才真正跳转；正在朗读时从新位置继续。
+class _ProgressRail extends StatefulWidget {
+  final ReaderController controller;
+  final Color color;
+  final Color accent;
+  final void Function(int charOffset) onDragPreview;
+  final void Function(int charOffset) onSeek;
+  const _ProgressRail({
+    required this.controller,
+    required this.color,
+    required this.accent,
+    required this.onDragPreview,
+    required this.onSeek,
+  });
+  @override
+  State<_ProgressRail> createState() => _ProgressRailState();
+}
+
+class _ProgressRailState extends State<_ProgressRail> {
+  double? _drag;
+  ReaderController get c => widget.controller;
+
+  double _ratioOf(int offset) {
+    final total = c.book?.totalChars ?? 0;
+    if (total <= 0) return 0;
+    return (offset / total).clamp(0.0, 1.0).toDouble();
+  }
+
+  int _offsetAt(double dy, double height) {
+    final total = c.book?.totalChars ?? 0;
+    if (total <= 0 || height <= 0) return 0;
+    final r = (dy / height).clamp(0.0, 1.0);
+    return (r * (total - 1)).round();
+  }
+
+  void _update(Offset local, double height, {required bool commit}) {
+    final offset = _offsetAt(local.dy, height);
+    if (commit) {
+      // 单击：直接定位，不进入拖动态（否则气泡会一直挂着不消失）
+      widget.onSeek(offset);
+      return;
+    }
+    setState(() => _drag = _ratioOf(offset));
+    widget.onDragPreview(offset);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final book = c.book;
+    if (book == null || book.totalChars <= 0) return const SizedBox(width: 22);
+    final current = _drag ?? _ratioOf(c.player.charOffset);
+    final chapters = book.chapters;
+    return SizedBox(
+      width: 22,
+      child: LayoutBuilder(
+        builder: (ctx, cons) {
+          final h = cons.maxHeight;
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (d) => _update(d.localPosition, h, commit: true),
+            onVerticalDragStart: (d) => _update(d.localPosition, h, commit: false),
+            onVerticalDragUpdate: (d) => _update(d.localPosition, h, commit: false),
+            onVerticalDragEnd: (_) {
+              final r = _drag;
+              setState(() => _drag = null);
+              if (r == null) return;
+              widget.onSeek((r * (book.totalChars - 1)).round());
+            },
+            onVerticalDragCancel: () => setState(() => _drag = null),
+            child: MouseRegion(
+              cursor: SystemMouseCursors.resizeUpDown,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned(
+                    left: 9,
+                    right: 9,
+                    top: 0,
+                    bottom: 0,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: widget.color.withAlpha(26),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  // 章节刻度：章节太多时跳过，避免上千个 Positioned 拖慢正文
+                  for (final ch in chapters.length > 400 ? const <ChapterRef>[] : chapters)
+                    Positioned(
+                      left: 6,
+                      right: 6,
+                      top: (book.paragraphCharStart(ch.start) / book.totalChars * h)
+                          .clamp(0.0, math.max(0.0, h - 1))
+                          .toDouble(),
+                      child: Container(height: 1, color: widget.color.withAlpha(45)),
+                    ),
+                  Positioned(
+                    left: 9,
+                    right: 9,
+                    top: 0,
+                    height: math.max(2.0, current * h),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: widget.accent.withAlpha(150),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    left: 3,
+                    right: 3,
+                    top: (current * h - 7).clamp(0.0, math.max(0.0, h - 14)).toDouble(),
+                    child: Container(
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: widget.accent,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: widget.color.withAlpha(60), width: 0.5),
+                      ),
+                    ),
+                  ),
+                  if (_drag != null)
+                    Positioned(
+                      right: 26,
+                      top: (current * h - 22).clamp(0.0, math.max(0.0, h - 48)).toDouble(),
+                      child: _bubble(book, current),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _bubble(ParsedBook book, double ratio) {
+    final bg = blendColor(c.config.fgColor, c.config.bgColor, 0.92);
+    final fg = Color(contrastTextOn(bg));
+    final offset = (ratio * (book.totalChars - 1)).round();
+    final chIdx = book.chapterIndexAt(offset);
+    final title = chIdx >= 0 ? book.chapters[chIdx].title : '正文';
+    final sentence = book.sentenceIndexAt(offset) + 1;
+    return IgnorePointer(
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 260),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: Color(bg),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: widget.color.withAlpha(40)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '${(ratio * 100).toStringAsFixed(1)}% · 第 $sentence 句',
+              style: TextStyle(fontSize: 11, color: fg.withAlpha(190)),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11.5, height: 1.3, color: fg),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
