@@ -43,7 +43,6 @@ class Sentence {
       text: asString(m['text']),
     );
   }
-
   List<int> toCompact() => [start, end, para];
   Map<String, dynamic> toJson() => {'start': start, 'end': end, 'para': para, 'text': text};
 }
@@ -62,7 +61,6 @@ class ChapterHint {
       offset: asInt(m['offset']),
     );
   }
-
   Map<String, dynamic> toJson() => {'title': title, 'level': level, 'offset': offset};
 }
 
@@ -364,6 +362,7 @@ String decodeBytes(Uint8List bytes) {
 }
 
 String _stripBom(String s) => s.startsWith('\uFEFF') ? s.substring(1) : s;
+
 String _decodeUtf16Bytes(Uint8List bytes, int offset, bool littleEndian) {
   final codes = <int>[];
   for (var i = offset; i + 1 < bytes.length; i += 2) {
@@ -470,6 +469,16 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
   }
 
   while (i < text.length) {
+    // 代理对（emoji / CJK 扩展字）整体前进，绝不从中间切开
+    final unit = text.codeUnitAt(i);
+    if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < text.length) {
+      final low = text.codeUnitAt(i + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        if (start < 0) start = i;
+        i += 2;
+        continue;
+      }
+    }
     final ch = text[i];
     // 段落硬换行才是句子边界；普通空格/Tab 不再把英文切成单词
     if (ch == '\n' || ch == '\r') {
@@ -514,6 +523,10 @@ List<Sentence> splitSentences(String text, List<int> paragraphStarts, SentenceRu
           cut = k + 1;
           break;
         }
+      }
+      if (cut > start && cut < text.length) {
+        final cu = text.codeUnitAt(cut);
+        if (cu >= 0xDC00 && cu <= 0xDFFF) cut--; // 切点落在低代理项上，回退一格
       }
       if (cut > start) {
         emit(start, cut);
@@ -570,6 +583,7 @@ final RegExp _reSpecial = RegExp(
   r'^(序章|序言|楔子|引子|前言|后记|尾声|终章|大结局|番外(?:[一二三四五六七八九十0-9]+|[\s\u3000]+[^\r\n]{0,20})?|附录(?:[一二三四五六七八九十0-9]+|[\s\u3000]+[^\r\n]{0,20})?|作者的话|内容简介|简介)$',
 );
 final RegExp _reMdHeading = RegExp(r'^(#{1,6})[\s\u3000]*(.+)$');
+
 HeadingHit? detectHeading(String rawLine, {bool markdown = false}) {
   final line = rawLine.trim();
   if (line.isEmpty || line.length > 60) return null;
@@ -870,13 +884,36 @@ class _EpubParser {
     return normalized.startsWith('/') ? normalized.substring(1) : normalized;
   }
 
-  ParsedBook parse(SentenceRule rule, String id, String title, String fingerprint, String path) {
-    String? opfPath;
-    for (final file in archive.files) {
-      if (file.isFile && file.name.toLowerCase().endsWith('.opf')) {
-        opfPath = file.name;
-        break;
+  /// 标准做法：先读 META-INF/container.xml 的 rootfile，避免包里多个 .opf 时选错
+  String? _opfFromContainer() {
+    final f = _find('META-INF/container.xml');
+    if (f == null) return null;
+    try {
+      final doc = xml.XmlDocument.parse(decodeBytes(f.content));
+      for (final e in doc.descendants.whereType<xml.XmlElement>()) {
+        if (e.name.local != 'rootfile') continue;
+        final full = (e.getAttribute('full-path') ?? '').trim();
+        if (full.isEmpty) continue;
+        final path = full.startsWith('/') ? full.substring(1) : full;
+        final hit = _find(path);
+        if (hit != null) return hit.name;
       }
+    } catch (e) {
+      warnings.add('container.xml 解析失败：$e');
+    }
+    return null;
+  }
+
+  ParsedBook parse(SentenceRule rule, String id, String title, String fingerprint, String path) {
+    String? opfPath = _opfFromContainer();
+    if (opfPath == null) {
+      for (final file in archive.files) {
+        if (file.isFile && file.name.toLowerCase().endsWith('.opf')) {
+          opfPath = file.name;
+          break;
+        }
+      }
+      if (opfPath != null) warnings.add('未找到 container.xml，按第一个 .opf 兜底：$opfPath');
     }
     if (opfPath == null) throw Exception('EPUB 缺少 OPF 文件（不是有效的 EPUB）');
     opfDir = p.url.dirname(opfPath);
@@ -922,6 +959,11 @@ class _EpubParser {
     for (final path in spine) {
       final file = _find(path);
       if (file == null) continue;
+      // 解压体积保护：异常/恶意章节文件不能把内存拖死（不影响 200MB 源文件上限）
+      if (file.size > 64 * 1024 * 1024) {
+        warnings.add('章节解压后过大（${formatFileSize(file.size)}），已跳过：$path');
+        continue;
+      }
       final base = buffer.length;
       fileBase[path] = base;
       final extractor = _XhtmlExtractor(base);
@@ -1119,6 +1161,7 @@ String _escapeXml(String text) => text
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&apos;');
+
 String _stripTags(String xhtml) {
   var s = xhtml
       .replaceAll(RegExp(r'<(script|style)[\s\S]*?</\1>', caseSensitive: false), ' ')
@@ -1156,6 +1199,10 @@ class _DocxParser {
     final archive = ZipDecoder().decodeBytes(bytes, verify: false);
     final file = _archiveFile(archive, 'word/document.xml');
     if (file == null) throw Exception('DOCX 缺少 word/document.xml');
+    // 解压体积保护：高压缩比的异常文档不能把内存拖死
+    if (file.size > 96 * 1024 * 1024) {
+      throw Exception('DOCX 正文解压后 ${formatFileSize(file.size)}，过大无法解析，请先拆分文档');
+    }
     final doc = xml.XmlDocument.parse(decodeBytes(file.content));
     final buf = StringBuffer();
     final paraStarts = <int>[];
@@ -1262,6 +1309,7 @@ class BookCache {
   }
 
   static String _esc(String s) => s.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+
   static Future<ParsedBook?> load(String id) async {
     final f = fileOf(id);
     if (!f.existsSync()) return null;
