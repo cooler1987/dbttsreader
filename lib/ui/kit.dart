@@ -106,7 +106,6 @@ class _SectionTitle extends StatelessWidget {
   }
 }
 
-
 // ────────────────────────────── 调色板 ──────────────────────────────
 Future<int?> pickColorDialog(BuildContext context, int initial) {
   return showDialog<int>(context: context, builder: (_) => ColorPickerDialog(initial: initial));
@@ -129,7 +128,6 @@ class _ColorPickerDialogState extends State<ColorPickerDialog> {
     0xFF1E1E1E, 0xFF23343B, 0xFF302A24, 0xFF3A3244, 0xFFFFD54F, 0xFF81C784,
     0xFF64B5F6, 0xFFE57373, 0xFFB39DDB, 0xFF4DB6AC,
   ];
-
   @override
   void initState() {
     super.initState();
@@ -147,7 +145,6 @@ class _ColorPickerDialogState extends State<ColorPickerDialog> {
   }
 
   int get _value => 0xFF000000 | (_r.round() << 16) | (_g.round() << 8) | _b.round();
-
   void _syncHex() {
     _hex.text = hexOf(_value);
     setState(() {});
@@ -283,6 +280,9 @@ class IosSheet extends StatelessWidget {
   final double width;
   final double? height;
   final EdgeInsets padding;
+
+  /// false 时右上角关闭按钮禁用：导出进行中不允许把任务丢到后台偷跑额度
+  final bool canClose;
   const IosSheet({
     super.key,
     required this.title,
@@ -292,8 +292,8 @@ class IosSheet extends StatelessWidget {
     this.width = 640,
     this.height,
     this.padding = const EdgeInsets.fromLTRB(16, 12, 16, 12),
+    this.canClose = true,
   });
-
   @override
   Widget build(BuildContext context) {
     final p = IosPalette.of(context);
@@ -336,12 +336,16 @@ class IosSheet extends StatelessWidget {
                     CupertinoButton(
                       padding: EdgeInsets.zero,
                       minSize: 28,
-                      onPressed: () => Navigator.pop(context),
+                      onPressed: canClose ? () => Navigator.pop(context) : null,
                       child: Container(
                         width: 28,
                         height: 28,
                         decoration: BoxDecoration(color: p.fill, shape: BoxShape.circle),
-                        child: Icon(Icons.close_rounded, size: 16, color: p.secondary),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 16,
+                          color: canClose ? p.secondary : p.tertiary,
+                        ),
                       ),
                     ),
                   ],
@@ -370,7 +374,6 @@ class IosSection extends StatelessWidget {
   final String? footer;
   final List<Widget> children;
   const IosSection({super.key, this.title, this.footer, required this.children});
-
   @override
   Widget build(BuildContext context) {
     final p = IosPalette.of(context);
@@ -425,7 +428,6 @@ class IosRow extends StatelessWidget {
     this.selected = false,
     this.dense = false,
   });
-
   @override
   Widget build(BuildContext context) {
     final p = IosPalette.of(context);
@@ -483,7 +485,6 @@ class IosSwitchRow extends StatelessWidget {
     required this.value,
     required this.onChanged,
   });
-
   @override
   Widget build(BuildContext context) {
     return IosRow(
@@ -505,7 +506,6 @@ class IosSegmented<T> extends StatelessWidget {
   final T value;
   final ValueChanged<T> onChanged;
   const IosSegmented({super.key, required this.items, required this.value, required this.onChanged});
-
   @override
   Widget build(BuildContext context) {
     final p = IosPalette.of(context);
@@ -535,7 +535,6 @@ class IosPill extends StatelessWidget {
   final VoidCallback? onTap;
   final Color? color;
   const IosPill({super.key, required this.label, this.icon, this.onTap, this.color});
-
   @override
   Widget build(BuildContext context) {
     final p = IosPalette.of(context);
@@ -567,7 +566,14 @@ class IosToast {
   static void show(BuildContext context, String message, {bool error = false}) {
     if (!context.mounted) return;
     final p = IosPalette.of(context);
-    final overlay = Overlay.of(context);
+    // 某些 dialog / sheet 上下文里取不到 Overlay：降级成 SnackBar，不再直接抛异常
+    final overlay = Overlay.maybeOf(context);
+    if (overlay == null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+      );
+      return;
+    }
     late OverlayEntry entry;
     entry = OverlayEntry(
       builder: (_) => Positioned(
@@ -632,11 +638,9 @@ class _BookmarkEditSheetState extends State<BookmarkEditSheet> {
   late final TextEditingController _tag;
   late bool _pinned;
   late int _color;
-
   ReaderController get c => widget.controller;
   Bookmark? get bm => widget.bookmark;
   bool get isNew => bm == null;
-
   @override
   void initState() {
     super.initState();
@@ -681,23 +685,28 @@ class _BookmarkEditSheetState extends State<BookmarkEditSheet> {
 
   void _save() {
     if (isNew) {
-      final (created, ok) = c.addBookmark(
-        title: _title.text,
-        note: _note.text,
-        tag: _tag.text,
-        color: _color,
-      );
+      final title = _title.text.trim();
+      final note = _note.text.trim();
+      final tag = _tag.text.trim();
+      final (created, ok) = c.addBookmark(title: title, note: note, tag: tag, color: _color);
       if (!ok) {
-        // 同一句已存在书签：把这次输入的标注合并进去，避免用户白填
-        c.updateBookmark(
-          created.id,
-          title: _title.text,
-          note: _note.text,
-          tag: _tag.text,
-          color: _color,
-          pinned: _pinned,
-        );
-        IosToast.show(context, '这一句已有书签，刚才填的内容已合并进去');
+        // 同一句已有书签：只合并用户这次真正填写过的字段。
+        // 什么都没填就什么都不改，绝不把已有标题/备注/颜色清空。
+        final hasInput =
+            title.isNotEmpty || note.isNotEmpty || tag.isNotEmpty || _color != 0 || _pinned;
+        if (hasInput) {
+          c.updateBookmark(
+            created.id,
+            title: title.isEmpty ? null : title,
+            note: note.isEmpty ? null : note,
+            tag: tag.isEmpty ? null : tag,
+            color: _color == 0 ? null : _color,
+            pinned: _pinned ? true : null,
+          );
+          IosToast.show(context, '这一句已有书签，已把你填写的内容合并进去');
+        } else {
+          IosToast.show(context, '这一句已经有书签了，原内容保持不变');
+        }
       } else {
         IosToast.show(context, '已添加书签');
       }
