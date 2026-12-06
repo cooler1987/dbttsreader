@@ -45,8 +45,8 @@ class AppPaths {
     _sweepOldLogs();
   }
 
-  /// 上次异常退出遗留的音频管道文件 / 导出分片目录。
-  /// 按修改时间兜底（24 小时前的才删）：双开实例时不会误删对方正在用的文件。
+  /// 启动早期的保守清理：此时还没拿到单实例锁，可能真有别的实例在跑，
+  /// 所以只删 24 小时前的遗留文件。
   static void _sweepTemp() {
     try {
       final cutoff = DateTime.now().subtract(const Duration(hours: 24));
@@ -54,6 +54,27 @@ class AppPaths {
         try {
           final name = p.basename(e.path);
           if (!e.statSync().modified.isBefore(cutoff)) continue;
+          if (e is File &&
+              (name.endsWith('.mp3') ||
+                  name.startsWith('pipe_') ||
+                  name.startsWith('single_play_buffer') ||
+                  name.startsWith('buf_'))) {
+            e.deleteSync();
+          } else if (e is Directory && name.startsWith('export_')) {
+            e.deleteSync(recursive: true);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  /// 必须在拿到单实例锁之后调用：此时可以确定没有别的实例正在用这些文件，
+  /// 上次崩溃遗留的音频管道 / 导出分片一次性清干净，不再等 24 小时。
+  static void sweepTempAggressive() {
+    try {
+      for (final e in temp.listSync()) {
+        try {
+          final name = p.basename(e.path);
           if (e is File &&
               (name.endsWith('.mp3') ||
                   name.startsWith('pipe_') ||
@@ -170,7 +191,7 @@ class AppLogger {
   }
 
   /// 采集端唯一一次过滤：级别 / 开关不通过的日志不进环形队列、不落盘，
-  /// 这样界面、内存、文件三处天然一致（旧版先入队后过滤，界面永远显示全部级别）
+  /// 这样界面、内存、文件三处天然一致
   static bool _accept(LogLevel lv) {
     if (!enabled) return keepErrorsWhenOff && lv == LogLevel.error;
     return lv.index >= minLevel.index;
@@ -218,8 +239,7 @@ class AppLogger {
     }
   }
 
-  /// 跨天自动换文件：旧版只在启动时按日期命名，开着过夜会把后几天的日志
-  /// 全部写进启动那天的文件，14 天清理也会误删
+  /// 跨天自动换文件：开着过夜也不会把后几天的日志写进启动那天的文件
   static void _ensureToday() {
     final key = _day(DateTime.now());
     if (key == _dayKey && _sink != null) return;
@@ -360,7 +380,7 @@ class AppLogger {
   static LogLevel get level => minLevel;
   static String levelName(LogLevel value) => value.name;
 
-  /// 清空内存与当天日志文件（不再往里写"已清空"提示，避免级别过滤不一致）
+  /// 清空内存与当天日志文件
   static Future<void> clearAll() async {
     _ring.clear();
     revision.value = revision.value + 1;
@@ -500,30 +520,70 @@ int blendColor(int fg, int bg, double alpha) {
 }
 
 // ────────────────────────────── 并发闸门 ──────────────────────────────
-/// 限制同时进行的合成请求数（正文 1 句 + 预读 + 导出共用同一个闸门）
+class _GateWaiter {
+  final Completer<bool> completer = Completer<bool>();
+  Timer? timer;
+}
+
+/// 限制同时进行的合成请求数（正文 1 句 + 预读 + 导出共用同一个闸门）。
+/// acquire 返回 false = 没拿到名额（已取消），调用方必须立刻退出且不要 release。
 class Semaphore {
   Semaphore(this.max);
   final int max;
   int _running = 0;
-  final List<Completer<void>> _waiters = <Completer<void>>[];
+  final List<_GateWaiter> _waiters = <_GateWaiter>[];
   int get running => _running;
   int get waiting => _waiters.length;
-  Future<void> acquire() async {
+
+  Future<bool> acquire({bool Function()? isCancelled}) async {
+    if (isCancelled?.call() ?? false) return false;
     if (_running < max) {
       _running++;
-      return;
+      return true;
     }
-    final c = Completer<void>();
-    _waiters.add(c);
-    await c.future;
+    final w = _GateWaiter();
+    _waiters.add(w);
+    if (isCancelled != null) {
+      w.timer = Timer.periodic(const Duration(milliseconds: 100), (t) {
+        if (w.completer.isCompleted) {
+          t.cancel();
+          return;
+        }
+        if (isCancelled()) {
+          _waiters.remove(w);
+          t.cancel();
+          w.completer.complete(false);
+        }
+      });
+    }
+    final ok = await w.completer.future;
+    w.timer?.cancel();
+    w.timer = null;
+    return ok;
   }
 
   void release() {
-    if (_waiters.isNotEmpty) {
-      _waiters.removeAt(0).complete();
-      return;
+    while (_waiters.isNotEmpty) {
+      final w = _waiters.removeAt(0);
+      w.timer?.cancel();
+      w.timer = null;
+      if (!w.completer.isCompleted) {
+        w.completer.complete(true);
+        return;
+      }
     }
     if (_running > 0) _running--;
+  }
+
+  /// 会话结束 / 销毁时唤醒所有等待者，避免 Future 永远挂着
+  void abortWaiting() {
+    final list = List<_GateWaiter>.from(_waiters);
+    _waiters.clear();
+    for (final w in list) {
+      w.timer?.cancel();
+      w.timer = null;
+      if (!w.completer.isCompleted) w.completer.complete(false);
+    }
   }
 }
 
@@ -566,7 +626,6 @@ class NetworkRoute {
       port: asInt(m['port'], 7890),
     );
   }
-
   Map<String, dynamic> toJson() => {'mode': mode.name, 'host': host, 'port': port};
   String get label {
     switch (mode) {
@@ -620,18 +679,18 @@ class ProxyResolver {
       );
       if (r.exitCode != 0) return null;
       final out = r.stdout.toString();
-      var enable = false;
-      String? server;
-      for (final line in out.split(RegExp(r'\r?\n'))) {
-        if (line.contains('ProxyEnable')) {
-          final parts = line.trim().split(RegExp(r'\s{2,}'));
-          enable = parts.isNotEmpty && parts.last.trim().startsWith('0x1');
-        }
-        if (line.contains('ProxyServer')) {
-          final parts = line.trim().split(RegExp(r'\s{2,}'));
-          if (parts.length >= 2) server = parts.last.trim();
-        }
-      }
+      // 按 "名称 + 类型 + 值" 正则取值，不再依赖系统语言 / 空格宽度
+      final enableMatch = RegExp(
+        r'ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)',
+        caseSensitive: false,
+      ).firstMatch(out);
+      final serverMatch = RegExp(
+        r'ProxyServer\s+REG_SZ\s+([^\r\n]+)',
+        caseSensitive: false,
+      ).firstMatch(out);
+      final enable = enableMatch != null &&
+          (int.tryParse(enableMatch.group(1) ?? '0', radix: 16) ?? 0) != 0;
+      final server = serverMatch?.group(1)?.trim();
       if (!enable || server == null || server.isEmpty) return null;
       return _normalize(server);
     } catch (e) {
@@ -666,15 +725,27 @@ class ProxyResolver {
   }
 }
 
+class _RetiredClient {
+  final http.Client client;
+  final DateTime at;
+  _RetiredClient(this.client, this.at);
+}
+
 class HttpClientFactory {
   static final Map<String, http.Client> _cache = <String, http.Client>{};
+  static final List<_RetiredClient> _retired = <_RetiredClient>[];
+
+  /// 退休宽限期：旧 client 不再接新请求，但让进行中的请求自然跑完，
+  /// 覆盖自定义引擎最长 300s 超时，避免"保存设置把正在合成的一句打断"。
+  static const Duration _grace = Duration(seconds: 300);
 
   /// 同一个路由复用同一个 client（长连接）。
-  /// 缓存键包含"实际解析出的代理"：系统代理中途开/关时自然换新连接，不会拿旧池子硬撑。
+  /// 缓存键包含"实际解析出的代理"：系统代理中途开/关时自然换新连接。
   static Future<http.Client> create(
     NetworkRoute route, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
+    _sweepRetired();
     String? proxy;
     switch (route.mode) {
       case RouteMode.direct:
@@ -694,7 +765,7 @@ class HttpClientFactory {
     final io = HttpClient()
       ..connectionTimeout = timeout
       ..idleTimeout = const Duration(seconds: 60)
-      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TtsReader/1.1';
+      ..userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TtsReader/1.2';
     final v = proxy;
     io.findProxy = (uri) {
       // 本地中转 / 内网服务必须绕过代理，否则开了系统代理就连不上 127.0.0.1 的引擎
@@ -703,12 +774,11 @@ class HttpClientFactory {
     };
     final client = IOClient(io);
     _cache[key] = client;
-    // 系统代理反复切换时避免池子无限增长
+    // 系统代理反复切换时避免池子无限增长；淘汰也走退休，不硬关
     while (_cache.length > 12) {
       final oldest = _cache.keys.first;
-      try {
-        _cache.remove(oldest)?.close();
-      } catch (_) {}
+      final c = _cache.remove(oldest);
+      if (c != null) _retire(c);
     }
     return client;
   }
@@ -728,25 +798,55 @@ class HttpClientFactory {
     return false;
   }
 
-  /// 路由或代理配置变化后调用，丢弃旧连接
+  /// 路由或代理配置变化后调用：旧连接立刻停用，但不强行 close，
+  /// 正在朗读 / 导出的请求继续用旧连接跑完。
   static void invalidate([NetworkRoute? route]) {
     if (route == null) {
       for (final c in _cache.values) {
-        try {
-          c.close();
-        } catch (_) {}
+        _retire(c);
       }
       _cache.clear();
       ProxyResolver._cached = null;
-      return;
+      ProxyResolver._cachedAt = DateTime.fromMillisecondsSinceEpoch(0);
+    } else {
+      final prefix = '${route.key}|';
+      final keys = _cache.keys.where((k) => k.startsWith(prefix)).toList();
+      for (final k in keys) {
+        final c = _cache.remove(k);
+        if (c != null) _retire(c);
+      }
     }
-    final prefix = '${route.key}|';
-    final keys = _cache.keys.where((k) => k.startsWith(prefix)).toList();
-    for (final k in keys) {
+    _sweepRetired();
+  }
+
+  static void _retire(http.Client c) => _retired.add(_RetiredClient(c, DateTime.now()));
+
+  static void _sweepRetired() {
+    if (_retired.isEmpty) return;
+    final now = DateTime.now();
+    _retired.removeWhere((e) {
+      if (now.difference(e.at) < _grace) return false;
       try {
-        _cache.remove(k)?.close();
+        e.client.close();
+      } catch (_) {}
+      return true;
+    });
+  }
+
+  /// 进程退出前统一收尾
+  static void shutdown() {
+    for (final c in _cache.values) {
+      try {
+        c.close();
       } catch (_) {}
     }
+    _cache.clear();
+    for (final e in _retired) {
+      try {
+        e.client.close();
+      } catch (_) {}
+    }
+    _retired.clear();
   }
 }
 
@@ -759,7 +859,7 @@ class BookId {
 
 class BookFingerprint {
   /// 文件大小 + 修改时间 + 头尾各 4KB 的 MD5。
-  /// 加入 mtime 后，文件中段被改动也能正确失效缓存（旧版只取头尾会漏判）。
+  /// 加入 mtime 后，文件中段被改动也能正确失效缓存。
   static String ofFile(String path, int size) {
     try {
       final mtime = File(path).lastModifiedSync().millisecondsSinceEpoch;
@@ -795,6 +895,7 @@ const String defaultFishModel = 's2.1-pro-free';
 
 /// 音质档位：默认 64kbps，可选 128kbps
 const List<int> audioBitrateChoices = <int>[64, 128];
+
 int normalizeBitrate(int v) => v >= 128 ? 128 : 64;
 
 /// 发音人类型：内置（来自引擎自带音色表）/ 自建
@@ -802,7 +903,6 @@ enum VoiceKind { builtin, custom }
 
 /// 发音人：与具体引擎解耦。
 /// scope='*' 表示「通用」，任何引擎都能用；scope=engineId 表示只属于该引擎。
-/// 旧版只有 engineId，读取时自动迁移成 scope。
 class VoiceEntry {
   String id;
   String name;
@@ -828,11 +928,9 @@ class VoiceEntry {
     this.createdAt = '',
     this.updatedAt = '',
   }) : tags = tags ?? <String>[];
-
   bool get universal => scope == '*' || scope.trim().isEmpty;
   bool matches(String engineId) => universal || scope == engineId;
   String get displayName => name.trim().isEmpty ? voiceId : name;
-
   factory VoiceEntry.fromJson(dynamic raw) {
     final m = asMap(raw);
     final scopeRaw = asString(m['scope']);
@@ -851,7 +949,6 @@ class VoiceEntry {
       updatedAt: asString(m['updatedAt']),
     );
   }
-
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
@@ -1026,6 +1123,7 @@ class VoiceStore {
 }
 
 enum BodyMode { json, text, none }
+
 enum ResponseMode { bytes, base64Json, urlJson }
 
 class HeaderPair {
@@ -1036,7 +1134,6 @@ class HeaderPair {
     final m = asMap(raw);
     return HeaderPair(name: asString(m['name']), value: asString(m['value']));
   }
-
   Map<String, dynamic> toJson() => {'name': name, 'value': value};
 }
 
@@ -1078,7 +1175,6 @@ class CustomRequest {
       timeoutSec: asInt(m['timeoutSec'], 60).clamp(5, 300).toInt(),
     );
   }
-
   Map<String, dynamic> toJson() => {
         'method': method,
         'url': url,
@@ -1178,7 +1274,6 @@ class EngineConfig {
       custom: CustomRequest.fromJson(m['custom']),
     );
   }
-
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
@@ -1223,7 +1318,6 @@ class SentenceRule {
       mergeShort: asBool(m['mergeShort'], true),
     );
   }
-
   Map<String, dynamic> toJson() => {
         'terminators': terminators,
         'closers': closers,
@@ -1280,7 +1374,6 @@ class BookEntry {
       fingerprint: asString(m['fingerprint']),
     );
   }
-
   Map<String, dynamic> toJson() => {
         'id': id,
         'title': title,
@@ -1325,7 +1418,6 @@ class Bookmark {
   String engineId;
   String voiceId;
   double speed;
-
   Bookmark({
     required this.id,
     required this.bookId,
@@ -1347,7 +1439,6 @@ class Bookmark {
     this.voiceId = '',
     this.speed = 1.0,
   });
-
   String get displayTitle {
     if (title.trim().isNotEmpty) return title.trim();
     final ch = chapterTitle.trim();
@@ -1390,7 +1481,6 @@ class Bookmark {
       speed: asDouble(m['speed'], 1.0),
     );
   }
-
   Map<String, dynamic> toJson() => {
         'id': id,
         'bookId': bookId,
@@ -1453,18 +1543,15 @@ class AppConfig {
   bool logEnabled = true;
   String logLevel = 'info';
   bool logKeepErrors = true;
-
   AppConfig() {
     engines = [EngineConfig.microsoft(), EngineConfig.fish(), EngineConfig.customEngine()];
     VoiceStore.ensureDefaults(this);
   }
-
   List<VoiceEntry> voicesOf(String engineId) => VoiceStore.list(this, engineId);
 
   /// 某引擎下是否还有这个音色（删除发音人后判断是否需要回退）
   bool hasVoiceValue(String engineId, String voiceId) =>
       VoiceStore.list(this, engineId).any((v) => v.voiceId == voiceId);
-
   List<Bookmark> bookmarksOf(String bookId) {
     final list = bookmarks.where((b) => b.bookId == bookId).toList();
     list.sort((a, b) {
@@ -1510,7 +1597,7 @@ class AppConfig {
     cfg.bookmarks = asList(m['bookmarks']).map((e) => Bookmark.fromJson(e)).toList();
     final posRaw = asMap(m['positions']);
     cfg.positions = posRaw.map((k, v) => MapEntry(k, asInt(v)));
-    // 进度双真值修复：positions 缺失时用书架里的 charOffset 兜底，避免"进度条 60% 却从头读"
+    // 进度双真值兜底：positions 缺失时用书架里的 charOffset，避免"进度 60% 却从头读"
     for (final entry in cfg.shelf) {
       if (!cfg.positions.containsKey(entry.id) && entry.charOffset > 0) {
         cfg.positions[entry.id] = entry.charOffset;
@@ -1523,7 +1610,6 @@ class AppConfig {
     cfg.logLevel = lv == 'all' ? 'trace' : lv;
     cfg.voices = asList(m['voices']).map((e) => VoiceEntry.fromJson(e)).toList();
     VoiceStore.migrate(cfg);
-    // 版本迁移只做一次：老版本号落盘后，下次启动直接走新结构
     cfg.version = 6;
     return cfg;
   }
@@ -1566,13 +1652,18 @@ class ConfigStore {
   bool _saving = false;
   bool _dirty = false;
 
-  /// 上次成功写盘的序列化结果：内容没变就跳过写盘（10 秒兜底 flush 不再空转磁盘）
+  /// 上次成功写盘的序列化结果：内容没变就跳过写盘
   String? _lastSaved;
+
+  /// 最近一次写盘失败原因：数据页会显示，不再"静默丢配置"
+  String lastSaveError = '';
+
   String _encode() => const JsonEncoder.withIndent('  ').convert(config.toJson());
+
   Future<AppConfig> load() async {
+    final f = AppPaths.configFile;
+    final bak = File('${f.path}.bak');
     try {
-      var f = AppPaths.configFile;
-      var bak = File('${f.path}.bak');
       if (!f.existsSync() && bak.existsSync()) {
         // 上次写到一半被杀：用备份顶一下
         try {
@@ -1580,8 +1671,7 @@ class ConfigStore {
         } catch (_) {}
       }
       if (f.existsSync()) {
-        final raw = jsonDecode(await f.readAsString());
-        config = AppConfig.fromJson(raw);
+        config = AppConfig.fromJson(jsonDecode(await f.readAsString()));
         AppLogger.info('配置加载完成：${config.engines.length} 个引擎 / 书架 ${config.shelf.length} 本');
       } else {
         config = AppConfig();
@@ -1589,12 +1679,31 @@ class ConfigStore {
         AppLogger.info('首次启动，生成默认配置');
       }
     } catch (e, st) {
-      config = AppConfig();
-      AppLogger.error('配置损坏，已回退默认', e, st);
+      AppLogger.error('配置损坏，尝试用备份恢复', e, st);
+      var restored = false;
+      if (bak.existsSync()) {
+        try {
+          config = AppConfig.fromJson(jsonDecode(await bak.readAsString()));
+          restored = true;
+          AppLogger.warn('已用 config.json.bak 恢复配置');
+        } catch (_) {}
+      }
+      if (!restored) {
+        config = AppConfig();
+        AppLogger.error('备份也不可用，已回退默认配置');
+      }
       try {
-        final bad = AppPaths.configFile;
-        if (bad.existsSync()) bad.renameSync('${bad.path}.broken');
+        if (f.existsSync()) {
+          final broken = File('${f.path}.broken');
+          if (broken.existsSync()) broken.deleteSync();
+          f.renameSync(broken.path);
+        }
       } catch (_) {}
+      if (restored) {
+        try {
+          bak.copySync(f.path);
+        } catch (_) {}
+      }
     }
     _lastSaved = _encode();
     loaded = true;
@@ -1606,7 +1715,6 @@ class ConfigStore {
     _debounce = Timer(const Duration(milliseconds: 500), () => unawaited(saveNow()));
   }
 
-  /// 原子写：写 tmp → 旧文件转 bak → tmp 转正 → 删 bak；并发调用合并成一次
   Future<void> saveNow() async {
     _debounce?.cancel();
     _debounce = null;
@@ -1625,42 +1733,85 @@ class ConfigStore {
     }
   }
 
+  /// 安全写：写 tmp → 回读校验 → 旧文件转 bak → tmp 转正。
+  /// 任何一步失败都把 bak 恢复回来，绝不留下"旧的没了、新的没上"的中间态；
+  /// 成功后保留 .bak 作为灾难恢复副本。
   Future<void> _writeOnce() async {
+    File? tmp;
+    File? bak;
+    var movedOld = false;
     try {
       final json = _encode();
       if (json == _lastSaved) return;
       final f = AppPaths.configFile;
       if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
-      final tmp = File('${f.path}.tmp');
+      tmp = File('${f.path}.tmp');
       await tmp.writeAsString(json, flush: true);
-      final bak = File('${f.path}.bak');
-      if (bak.existsSync()) {
-        try {
-          bak.deleteSync();
-        } catch (_) {}
-      }
+      final check = await tmp.readAsString();
+      if (check != json) throw Exception('临时配置回读校验失败');
+      bak = File('${f.path}.bak');
       if (f.existsSync()) {
+        if (bak.existsSync()) {
+          try {
+            bak.deleteSync();
+          } catch (_) {}
+        }
         try {
           f.renameSync(bak.path);
-        } catch (_) {}
+          movedOld = true;
+        } catch (e) {
+          throw Exception('无法备份现有配置（文件被占用或无权限）：$e');
+        }
       }
       await tmp.rename(f.path);
       _lastSaved = json;
-      if (bak.existsSync()) {
-        try {
-          bak.deleteSync();
-        } catch (_) {}
-      }
+      lastSaveError = '';
     } catch (e, st) {
+      lastSaveError = '$e';
       AppLogger.error('配置保存失败', e, st);
+      final f = AppPaths.configFile;
+      try {
+        if (movedOld && bak != null && bak.existsSync() && !f.existsSync()) {
+          bak.copySync(f.path);
+          AppLogger.warn('写盘失败，已把备份恢复为当前配置');
+        }
+      } catch (_) {}
+      try {
+        if (tmp != null && tmp.existsSync()) tmp.deleteSync();
+      } catch (_) {}
     }
   }
 }
 
 // ────────────────────────────── 备份 / 恢复 ──────────────────────────────
 class BackupService {
-  static String export(AppConfig config) {
+  /// includeSecrets=false：抹掉 API Key 与明文鉴权头，方便安全分享备份
+  static String export(AppConfig config, {bool includeSecrets = true}) {
     final data = config.toJson();
+    if (!includeSecrets) {
+      const sensitive = <String>[
+        'authorization', 'x-api-key', 'api-key', 'apikey', 'token', 'x-auth-token',
+      ];
+      final engines = data['engines'];
+      if (engines is List) {
+        for (final e in engines) {
+          if (e is! Map) continue;
+          e['fishKey'] = '';
+          final custom = e['custom'];
+          if (custom is! Map) continue;
+          final headers = custom['headers'];
+          if (headers is! List) continue;
+          for (final h in headers) {
+            if (h is! Map) continue;
+            final name = '${h['name'] ?? ''}'.toLowerCase().trim();
+            final value = '${h['value'] ?? ''}';
+            // 模板变量 {{api_key}} 本身不含密钥，保留；只抹明文
+            if (sensitive.contains(name) && !value.contains('{{')) h['value'] = '';
+          }
+        }
+      }
+      data['secretsStripped'] = true;
+    }
     data['exportedAt'] = DateTime.now().toIso8601String();
     data['app'] = 'TtsReader';
     return const JsonEncoder.withIndent('  ').convert(data);
