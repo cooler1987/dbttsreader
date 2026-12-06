@@ -16,8 +16,7 @@ class EngineEditor extends StatefulWidget {
 }
 
 class _EngineEditorState extends State<EngineEditor> {
-  /// 关键修复：编辑的是克隆出来的草稿，不点「保存并应用」就直接关掉，
-  /// 不会污染活配置（旧版 _draft => widget.config 是原地改，取消形同虚设）。
+  /// 编辑的是克隆出来的草稿，不点「保存并应用」就直接关掉，不会污染活配置。
   late EngineConfig _draft;
   late TextEditingController _name;
   late TextEditingController _host;
@@ -28,6 +27,7 @@ class _EngineEditorState extends State<EngineEditor> {
   late TextEditingController _timeout;
   late TextEditingController _body;
   late TextEditingController _fieldPath;
+  late TextEditingController _curl;
   int _headerEpoch = 0;
   bool _testing = false;
 
@@ -44,12 +44,31 @@ class _EngineEditorState extends State<EngineEditor> {
     _timeout = TextEditingController(text: '${_draft.custom.timeoutSec}');
     _body = TextEditingController(text: _draft.custom.body);
     _fieldPath = TextEditingController(text: _draft.custom.fieldPath);
+    _curl = TextEditingController();
+  }
+
+  /// 多行 cURL 一键导入（支持 \ / ^ / 反引号续行、curl.exe、PowerShell 的 & curl）
+  void _importCurl() {
+    final parsed = CurlParser.parse(_curl.text);
+    if (parsed == null) {
+      _toast('没识别出 URL（支持 curl / curl.exe / & curl 开头，可多行）');
+      return;
+    }
+    setState(() {
+      _draft.custom = parsed;
+      _headerEpoch++;
+      _url.text = parsed.url;
+      _body.text = parsed.body;
+      _fieldPath.text = parsed.fieldPath;
+      _timeout.text = '${parsed.timeoutSec}';
+    });
+    _toast('已导入 cURL（${parsed.headers.length} 个请求头）');
   }
 
   @override
   void dispose() {
     for (final ctrl in [
-      _name, _host, _port, _fishKey, _fishModel, _url, _timeout, _body, _fieldPath
+      _name, _host, _port, _fishKey, _fishModel, _url, _timeout, _body, _fieldPath, _curl
     ]) {
       ctrl.dispose();
     }
@@ -89,10 +108,11 @@ class _EngineEditorState extends State<EngineEditor> {
     } else {
       engines.add(_draft);
     }
+    // 连接池改为「退休制」：旧连接不再接新请求，但进行中的朗读/导出会自然跑完
     HttpClientFactory.invalidate();
     ConfigStore.instance.saveNow();
     widget.onSaved(_draft);
-    _toast('已保存，代理与连接池已刷新');
+    _toast('已保存；新请求走新连接，进行中的朗读/导出不会被打断');
     setState(() {});
   }
 
@@ -158,9 +178,13 @@ class _EngineEditorState extends State<EngineEditor> {
                 label: Text(_testing ? '测试中…' : '连通性测试'),
               ),
               const SizedBox(width: 10),
-              const Expanded(
-                child: Text('未点保存直接关闭 = 放弃修改',
-                    style: TextStyle(fontSize: 10.5, color: Colors.black45)),
+              Expanded(
+                child: Text(
+                  _draft.kind == EngineKind.microsoft
+                      ? '未点保存直接关闭 = 放弃修改'
+                      : '连通性测试会真实合成一句，可能消耗额度；未点保存直接关闭 = 放弃修改',
+                  style: const TextStyle(fontSize: 10.5, color: Colors.black45),
+                ),
               ),
               FilledButton(onPressed: _save, child: const Text('保存并应用')),
             ],
@@ -430,29 +454,25 @@ class _EngineEditorState extends State<EngineEditor> {
         ),
         KeyedSubtree(key: ValueKey('headers$_headerEpoch'), child: _headersEditor(draft)),
         const SizedBox(height: 8),
-        TextField(
-          style: const TextStyle(fontFamily: 'Consolas', fontSize: 11),
-          decoration: const InputDecoration(
-            isDense: true,
-            hintText: '粘贴 cURL 后回车导入（-X / -H / -d / --data-raw / --json）',
-            border: OutlineInputBorder(),
-          ),
-          onSubmitted: (value) {
-            final parsed = CurlParser.parse(value);
-            if (parsed == null) {
-              _toast('没识别出 URL');
-              return;
-            }
-            setState(() {
-              draft.custom = parsed;
-              _headerEpoch++;
-              _url.text = parsed.url;
-              _body.text = parsed.body;
-              _fieldPath.text = parsed.fieldPath;
-              _timeout.text = '${parsed.timeoutSec}';
-            });
-            _toast('已导入 cURL（${parsed.headers.length} 个请求头）');
-          },
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _curl,
+                minLines: 1,
+                maxLines: 4,
+                style: const TextStyle(fontFamily: 'Consolas', fontSize: 11),
+                decoration: const InputDecoration(
+                  isDense: true,
+                  hintText: '粘贴 cURL（支持多行 \\ / ^ / 反引号续行、curl.exe、PowerShell），点右侧导入',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(onPressed: _importCurl, child: const Text('导入')),
+          ],
         ),
         const Divider(height: 24),
         _voiceManager(draft, rawLabel: '音色值（{{voice}}）'),
@@ -539,7 +559,7 @@ class _EngineEditorState extends State<EngineEditor> {
             ),
           ),
         const SizedBox(height: 4),
-        Text(
+        const Text(
           '提示：发音人保存在全局库里，改完记得点「保存并应用」把引擎的默认音色写进去。',
           style: TextStyle(fontSize: 10.5, color: Colors.black45),
         ),
