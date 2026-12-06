@@ -2039,6 +2039,7 @@ class _SectionTitle extends StatelessWidget {
     );
   }
 }
+
 // ────────────────────────────── 导出对话框 ──────────────────────────────
 class ExportDialog extends StatefulWidget {
   final ReaderController controller;
@@ -2751,19 +2752,109 @@ class _VoicePickerDialogState extends State<VoicePickerDialog> {
           ],
         );
       case EngineKind.custom:
+        final saved = c.config.voicesOf(cfg.id);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('自定义引擎的音色由接口自己决定，直接填字符串即可（对应模板变量 {{voice}}）',
-                style: TextStyle(fontSize: 11.5)),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _customVoice,
-              decoration: const InputDecoration(
-                labelText: '音色值（{{voice}}）',
-                border: OutlineInputBorder(),
-                isDense: true,
+            const Text('自定义引擎的音色由接口决定，可保存多个音色在朗读时切换（对应模板变量 {{voice}}）',
+                style: TextStyle(fontSize: 11.5, color: Colors.black54)),
+            const SizedBox(height: 10),
+            if (saved.isNotEmpty) ...[
+              const Text('已保存的音色', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              SizedBox(
+                height: 180,
+                child: ListView.builder(
+                  itemCount: saved.length,
+                  itemBuilder: (_, i) {
+                    final v = saved[i];
+                    final active = v.voiceId == c.player.voice;
+                    return ListTile(
+                      dense: true,
+                      selected: active,
+                      title: Text(v.name, style: const TextStyle(fontSize: 12)),
+                      subtitle: Text(v.voiceId, style: const TextStyle(fontSize: 9.5)),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextButton(
+                            onPressed: () => _use(v.voiceId),
+                            child: const Text('选用'),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline, size: 15),
+                            onPressed: () {
+                              c.removeVoice(v.id);
+                              setState(() {});
+                            },
+                          ),
+                        ],
+                      ),
+                      onTap: () => _use(v.voiceId),
+                    );
+                  },
+                ),
               ),
+              const Divider(),
+            ],
+            const Text('添加新音色', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _customVoice,
+                    decoration: const InputDecoration(
+                      labelText: '音色值（{{voice}} 变量）',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                      helperText: '如：alloy / echo / fable / onyx / nova / shimmer',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: TextField(
+                    decoration: const InputDecoration(
+                      labelText: '备注名（可选）',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    onSubmitted: (name) {
+                      final id = _customVoice.text.trim();
+                      if (id.isEmpty) {
+                        _toast('请先填写音色值');
+                        return;
+                      }
+                      c.addVoice(cfg.id, name.isEmpty ? id : name, id);
+                      _customVoice.clear();
+                      setState(() {});
+                      _toast('已添加音色');
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: () {
+                    final id = _customVoice.text.trim();
+                    if (id.isEmpty) {
+                      _toast('请先填写音色值');
+                      return;
+                    }
+                    c.addVoice(cfg.id, id, id);
+                    _customVoice.clear();
+                    setState(() {});
+                    _toast('已添加音色');
+                  },
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('保存'),
+                ),
+              ],
             ),
           ],
         );
@@ -3765,7 +3856,10 @@ class _EngineEditorState extends State<EngineEditor> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 TextButton(
-                  onPressed: () => setState(() => draft.voice = v.voiceId),
+                  onPressed: () {
+                    draft.voice = v.voiceId;
+                    setState(() {});
+                  },
                   child: const Text('选用'),
                 ),
                 IconButton(
@@ -3842,7 +3936,10 @@ class _EngineEditorState extends State<EngineEditor> {
             const SizedBox(width: 8),
             Expanded(child: _field('请求 URL', _url)),
             const SizedBox(width: 8),
-            SizedBox(width: 76, child: _field('超时(s)', _timeout)),
+            SizedBox(
+              width: 76,
+              child: _field('超时(s)', _timeout, onChanged: (v) => draft.custom.timeoutSec = int.tryParse(v) ?? 60),
+            ),
             const SizedBox(width: 8),
             _bitrateField(draft),
           ],
@@ -3932,6 +4029,65 @@ class _EngineEditorState extends State<EngineEditor> {
             });
             _toast('已导入 cURL（${parsed.headers.length} 个请求头）');
           },
+        ),
+        // ── 新增：发音人管理区域（和 Fish 分支结构一致） ──
+        const Divider(height: 24),
+        Row(
+          children: [
+            const _SectionTitle('发音人（{{voice}} 变量）'),
+            const Spacer(),
+            TextButton.icon(
+              onPressed: () {
+                final id = _newVoiceId.text.trim();
+                if (id.isEmpty) {
+                  _toast('请先填写音色值');
+                  return;
+                }
+                draft.voice = id;
+                widget.controller.addVoice(draft.id, _newVoiceName.text.trim(), id);
+                _newVoiceName.clear();
+                _newVoiceId.clear();
+                setState(() {});
+              },
+              icon: const Icon(Icons.add, size: 15),
+              label: const Text('添加'),
+            ),
+          ],
+        ),
+        for (final v in widget.controller.config.voicesOf(draft.id))
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            selected: draft.voice == v.voiceId,
+            title: Text(v.name, style: const TextStyle(fontSize: 12)),
+            subtitle: Text(v.voiceId, style: const TextStyle(fontSize: 9.5)),
+            leading: const Icon(Icons.record_voice_over_outlined, size: 16),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  onPressed: () {
+                    draft.voice = v.voiceId;
+                    setState(() {});
+                  },
+                  child: const Text('选用'),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.delete_outline, size: 15),
+                  onPressed: () {
+                    widget.controller.removeVoice(v.id);
+                    setState(() {});
+                  },
+                ),
+              ],
+            ),
+          ),
+        Row(
+          children: [
+            Expanded(child: _field('新音色备注名', _newVoiceName)),
+            const SizedBox(width: 8),
+            Expanded(child: _field('音色值（{{voice}}）', _newVoiceId)),
+          ],
         ),
       ],
     );
